@@ -63,6 +63,7 @@
     <nav id="modes" class="modes" aria-label="Sections">
       <button id="mode-devices" class="mode" type="button" data-view="devices" aria-controls="view-devices" aria-current="page">Devices</button>
       <button id="mode-activity" class="mode" type="button" data-view="activity" aria-controls="view-activity">Activity<span id="activity-count" class="mode-count" hidden></span></button>
+      <button id="mode-render" class="mode" type="button" data-view="render" aria-controls="view-render" hidden>Render</button>
       <button id="mode-settings" class="mode" type="button" data-view="settings" aria-controls="view-settings">Settings</button>
     </nav>
 
@@ -202,6 +203,81 @@
       </div>
     </section>
 
+    <!-- ============ Render ============ -->
+    <section id="view-render" class="view" aria-labelledby="render-title" hidden>
+      <div>
+        <div class="section-head">
+          <h2 id="render-title" class="section-title">Render</h2>
+          <span class="section-note">Blender files, rendered on your computers</span>
+        </div>
+        <div class="render-layout">
+          <section class="panel render-new" aria-labelledby="rn-title">
+            <h3 id="rn-title" class="panel-title">New render</h3>
+            <div class="row stack">
+              <span class="row-label">Blender file</span>
+              <div class="path-box"><svg class="chi" aria-hidden="true"><use href="#chi-file"/></svg><span id="rn-file" class="path-text mono" dir="auto">No file chosen</span></div>
+              <div class="btn-row tight">
+                <button id="rn-choose" class="btn" type="button">Choose file…</button>
+                <span id="rn-drop-hint" class="fine rn-hint" hidden>or drop a .blend file on this window</span>
+              </div>
+              <form id="rn-path-form" class="inline-form" novalidate hidden>
+                <label class="sr-only" for="rn-path-input">Full path of the .blend file</label>
+                <input id="rn-path-input" class="field mono" type="text" autocomplete="off" spellcheck="false" placeholder="Full path of the .blend file">
+                <button class="btn" type="submit">Use</button>
+              </form>
+            </div>
+            <p id="rn-scene" class="fine rn-scene" hidden></p>
+            <div id="rn-unpacked" class="rn-unpacked" hidden>
+              <p class="fine warn">These files aren’t packed into the .blend, so other computers won’t have them:</p>
+              <ul id="rn-unpacked-list" class="note-list"></ul>
+            </div>
+            <div class="row"><label class="row-label" for="rn-frames">Frames</label><input id="rn-frames" class="field mono" type="text" autocomplete="off" spellcheck="false" placeholder="1-250" aria-describedby="rn-frames-hint"></div>
+            <p id="rn-frames-hint" class="fine">Like 1-250, 1-250x2 (every second frame) or 1,5,10-20.</p>
+            <div class="row"><label class="row-label" for="rn-format">Image format</label>
+              <select id="rn-format" class="field">
+                <option value="">The scene’s</option>
+                <option value="png">PNG</option>
+                <option value="jpeg">JPEG</option>
+                <option value="exr">OpenEXR</option>
+                <option value="tiff">TIFF</option>
+              </select>
+            </div>
+            <div class="row"><span class="row-label">Save frames in</span>
+              <div class="rn-out">
+                <div class="path-box"><svg class="chi" aria-hidden="true"><use href="#chi-folder"/></svg><span id="rn-out" class="path-text mono" dir="auto">—</span></div>
+                <div class="btn-row tight">
+                  <button id="rn-out-change" class="btn small" type="button">Change…</button>
+                  <button id="rn-out-reset" class="btn quiet small" type="button" hidden>Default</button>
+                </div>
+              </div>
+            </div>
+            <div class="section-head rn-pcs-head">
+              <h4 class="small-head">Computers</h4>
+              <span class="grow"></span>
+              <button id="rn-refresh" class="btn quiet small" type="button"><svg class="chi" aria-hidden="true"><use href="#chi-hd-refresh"/></svg><span>Refresh</span></button>
+            </div>
+            <ul id="rn-pcs" class="item-list rn-pcs"></ul>
+            <p id="rn-pcs-note" class="fine" hidden></p>
+            <p id="rn-error" class="form-error" role="alert" hidden></p>
+            <div class="btn-row">
+              <button id="rn-start" class="btn primary" type="button" disabled>Render</button>
+            </div>
+          </section>
+          <section class="render-jobs" aria-labelledby="rj-title">
+            <h3 id="rj-title" class="small-head">Renders</h3>
+            <ol id="rj-list" class="ledger rj-list" hidden></ol>
+            <p id="rj-empty" class="empty-note">Renders you start appear here, with the frames as they arrive.</p>
+            <div class="rn-addon">
+              <h3 class="small-head">From inside Blender</h3>
+              <p class="fine">The ChimeraLink add-on (Blender 4.2 or later) starts renders from Blender’s Output properties and its Render menu.</p>
+              <button id="rn-addon" class="btn small" type="button">Get the Blender add-on</button>
+              <p id="rn-addon-note" class="fine" role="status" hidden></p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ Settings ============ -->
     <section id="view-settings" class="view" aria-labelledby="settings-title" hidden>
       <div>
@@ -247,6 +323,13 @@
             <label class="row toggle"><span>Copy received text to the clipboard</span><input type="checkbox" role="switch" data-setting="copy_text_to_clipboard"></label>
             <label class="row toggle"><span>Show ChimeraLink when someone wants to send something</span><input type="checkbox" role="switch" data-setting="open_window_on_request"></label>
             <label class="row toggle"><span>Show notifications</span><input type="checkbox" role="switch" data-setting="notifications"></label>
+          </section>
+
+          <section id="set-render" class="panel" aria-labelledby="set-h-render" hidden>
+            <h3 id="set-h-render" class="panel-title">Rendering</h3>
+            <label class="row toggle"><span>Let my trusted devices render Blender files on this computer</span><input type="checkbox" role="switch" data-setting="render_enabled"></label>
+            <p id="set-render-blender" class="fine">Looking for Blender…</p>
+            <p class="fine">Only turn this on for your own computers: a device that may render here can make Blender open files on this computer and gets the pictures back.</p>
           </section>
 
           <section class="panel" aria-labelledby="set-h-general">

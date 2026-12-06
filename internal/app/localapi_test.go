@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"chimeralink/blender"
 	"chimeralink/internal/config"
 	"chimeralink/internal/platform"
 	"chimeralink/internal/protocol"
@@ -116,11 +117,11 @@ func TestStateShape(t *testing.T) {
 			}
 		}
 	})
-	if want := []string{"env", "peers", "self", "settings", "share", "staged", "transfers"}; !slices.Equal(keys, want) {
+	if want := []string{"env", "peers", "renders", "self", "settings", "share", "staged", "transfers"}; !slices.Equal(keys, want) {
 		t.Fatalf("state keys = %v, want %v", keys, want)
 	}
-	if string(raw["staged"]) != "null" || string(raw["transfers"]) != "[]" {
-		t.Fatalf("staged = %s, transfers = %s", raw["staged"], raw["transfers"])
+	if string(raw["staged"]) != "null" || string(raw["transfers"]) != "[]" || string(raw["renders"]) != "[]" {
+		t.Fatalf("staged = %s, transfers = %s, renders = %s", raw["staged"], raw["transfers"], raw["renders"])
 	}
 
 	var settings map[string]any
@@ -827,5 +828,32 @@ func TestStateIgnoresSelfAndInvalidPeers(t *testing.T) {
 	e.disc.setPeers(self, bogus, testPeer("10.0.0.3:47474"))
 	if got := e.a.peerViews(); len(got) != 1 || got[0].ID != testPeerID {
 		t.Fatalf("peers = %+v", got)
+	}
+}
+
+// TestSaveBlenderAddon: POST /api/local/render/addon saves the add-on's zip in the
+// download folder (replacing an earlier copy) and shows it.
+func TestSaveBlenderAddon(t *testing.T) {
+	e := newTestEnv(t, ModeHeadless)
+	want := filepath.Join(e.a.store.DownloadDir(), blender.ZipName)
+	if err := os.WriteFile(want, []byte("an older copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got addonResponse
+	e.call("POST", "/api/local/render/addon", nil, 200, &got)
+	if got.Path != want {
+		t.Fatalf("path = %q, want %q", got.Path, want)
+	}
+	data, err := os.ReadFile(want)
+	zip, _ := blender.Zip()
+	if err != nil || string(data) != string(zip) {
+		t.Fatalf("the saved file isn't the add-on's zip (%v)", err)
+	}
+	if s := e.sys.snapshot(); !slices.Equal(s.revealed, []string{want}) {
+		t.Errorf("revealed = %q", s.revealed)
+	}
+	entries, _ := os.ReadDir(e.a.store.DownloadDir())
+	if len(entries) != 1 {
+		t.Errorf("the download folder holds %d files, want only the add-on", len(entries))
 	}
 }

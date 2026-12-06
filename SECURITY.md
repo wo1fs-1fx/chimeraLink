@@ -45,6 +45,8 @@ In scope:
 - the `chimeralink` program: the device-to-device protocol (mutual TLS, offers, uploads),
   discovery, the local API on `127.0.0.1` and the web interface it serves, the
   *Get ChimeraLink on another device* page, the command line;
+- rendering Blender files on other computers (the render routes, the helper that starts
+  Blender, `chimeralink render`) and the Blender add-on (`blender/`);
 - the macOS menu bar app (`macos/`), the Finder Quick Action and the `chimeralink://` URL
   scheme;
 - the Linux integration (systemd units, the desktop companion, the Files script) and the

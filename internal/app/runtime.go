@@ -493,6 +493,7 @@ func (a *App) env() Env {
 		Networking:     a.networking.Load(),
 		// systemd sets INVOCATION_ID for every unit it starts.
 		Service: a.mode == ModeHeadless && os.Getenv("INVOCATION_ID") != "",
+		Blender: a.hasBlender,
 	}
 	a.mu.Unlock()
 	if warnings == nil {

@@ -327,6 +327,32 @@ func (c *LocalClient) PatchSettings(ctx context.Context, p SettingsPatch) (Setti
 	return s, err
 }
 
+// Render starts rendering a .blend file on another device (POST /api/local/render).
+func (c *LocalClient) Render(ctx context.Context, req RenderRequest) (string, error) {
+	var out renderResponse
+	err := c.do(ctx, http.MethodPost, "/api/local/render", req, &out)
+	return out.JobID, err
+}
+
+// RenderCancel stops a render job this computer started.
+func (c *LocalClient) RenderCancel(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/api/local/render/"+url.PathEscape(id)+"/cancel", nil, nil)
+}
+
+// RenderCandidates lists the computers a render can use (this one first).
+func (c *LocalClient) RenderCandidates(ctx context.Context) ([]RenderCheck, error) {
+	var out []RenderCheck
+	err := c.do(ctx, http.MethodPost, "/api/local/render/candidates", nil, &out)
+	return out, err
+}
+
+// RenderCheck reports what a device (peerID "" for this computer) renders with.
+func (c *LocalClient) RenderCheck(ctx context.Context, peerID string) (RenderCheck, error) {
+	var out RenderCheck
+	err := c.do(ctx, http.MethodPost, "/api/local/render/check", renderCheckRequest{PeerID: peerID}, &out)
+	return out, err
+}
+
 // Events streams the SSE events of the instance to fn (starting with "hello")
 // until ctx is done, fn returns an error (returned as is) or the stream ends. The
 // stream is opened with client=cli, so the core does not count it as a UI window

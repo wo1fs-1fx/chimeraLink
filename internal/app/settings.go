@@ -1,12 +1,15 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"chimeralink/internal/config"
 	"chimeralink/internal/platform"
+	"chimeralink/internal/render"
 )
 
 // DefaultSettings returns the settings a new installation starts with on this
@@ -75,6 +78,14 @@ func SaveSettings(dir string, p SettingsPatch) (SettingsView, error) {
 	if p.DownloadDir != nil && check.DownloadDir != cur.DownloadDir {
 		if err := ensureWritableDir(check.DownloadDir); err != nil {
 			return SettingsView{}, err
+		}
+	}
+	if p.BlenderPath != nil && check.BlenderPath != "" && check.BlenderPath != cur.BlenderPath {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := render.NewFinder(nil).Check(ctx, check.BlenderPath)
+		cancel()
+		if err != nil {
+			return SettingsView{}, fmt.Errorf("That isn't a Blender program: %v.", err)
 		}
 	}
 	s, err := st.Update(p.apply)

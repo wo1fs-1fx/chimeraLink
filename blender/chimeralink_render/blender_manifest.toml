@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "chimeralink_render"
+version = "1.0.0"
+name = "ChimeraLink Render"
+tagline = "Render the frames of a .blend file on your other computers"
+maintainer = "wo1fs-1fx"
+type = "add-on"
+website = "https://github.com/wo1fs-1fx/chimeraLink"
+tags = ["Render"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:MIT"]
+copyright = ["2026 wo1fs-1fx"]
+
+[permissions]
+network = "Sends the .blend file to your computers through ChimeraLink"
+files = "Saves the file before a render and opens the frames' folder"

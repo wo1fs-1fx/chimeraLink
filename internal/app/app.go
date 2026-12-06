@@ -30,6 +30,7 @@ import (
 	"chimeralink/internal/peer"
 	"chimeralink/internal/platform"
 	"chimeralink/internal/protocol"
+	"chimeralink/internal/render"
 	"chimeralink/internal/transfer"
 	"chimeralink/internal/tray"
 	"chimeralink/internal/version"
@@ -107,6 +108,7 @@ type Options struct {
 
 	sys          *osFuncs                             // OS integration override (tests)
 	newDiscovery func(discovery.Options) discoveryAPI // discovery override (tests)
+	renderDir    string                               // render work folder override (tests)
 }
 
 // transferAPI is the part of *transfer.Manager the app uses.
@@ -182,6 +184,10 @@ type App struct {
 	disc       discoveryAPI
 	localAddrs func() []discovery.InterfaceAddr
 
+	finder  *render.Finder   // Blender on this computer
+	helper  *render.Helper   // renders for other devices; nil in ephemeral cores
+	renders *render.Requests // render jobs this computer started
+
 	hub   *hub
 	shell *shellConn // nil unless ModeShell
 	share *shareServer
@@ -237,6 +243,7 @@ type App struct {
 	outMu      sync.Mutex // headless stdout
 
 	mu             sync.Mutex // guards the fields below
+	hasBlender     bool       // Blender was found on this computer (Env.Blender)
 	warnings       []string
 	discWarning    string
 	lastBadge      int
@@ -455,7 +462,9 @@ func (a *App) attachEngine() error {
 		Logf:          a.logf,
 	})
 	a.mgr = mgr
-	a.server = peer.NewServer(id, mgr, a.logf)
+	server := peer.NewServer(id, mgr, a.logf)
+	a.attachRender(id.ID, server)
+	a.server = server
 	a.discPort = a.configuredPort()
 	newDiscovery := a.opts.newDiscovery
 	if newDiscovery == nil {
@@ -476,6 +485,51 @@ func (a *App) attachEngine() error {
 		NoAutoScan:   a.opts.NoAutoScan || a.ephemeral,
 	})
 	return nil
+}
+
+// attachRender creates the Blender finder, the render requests and (in a full core)
+// the helper that serves other devices' render jobs (docs/SPEC.md §9).
+func (a *App) attachRender(selfID string, server *peer.Server) {
+	a.finder = render.NewFinder(a.store.BlenderPath)
+	dir := a.opts.renderDir
+	if dir == "" {
+		var err error
+		if dir, err = render.WorkDir(selfID); err != nil {
+			dir = filepath.Join(a.dir, "render")
+			a.logf("render: no cache folder (%v); using %s", err, dir)
+		}
+	}
+	var local render.Client
+	if !a.ephemeral {
+		a.helper = render.NewHelper(render.HelperOptions{
+			Finder:   a.finder,
+			Policy:   a.store,
+			WorkDir:  dir,
+			PeerName: a.deviceName,
+			SelfID:   selfID,
+			OnEvent:  a.onHelperEvent,
+			Logf:     a.logf,
+		})
+		a.helper.Start() // before the peer server answers anything
+		server.SetRenderHandler(a.helper)
+		local = a.helper.LocalClient(selfID)
+	}
+	a.renders = render.NewRequests(render.RequestsOptions{
+		Finder:      a.finder,
+		Client:      a.client,
+		Local:       local,
+		SelfID:      selfID,
+		Self:        func() (string, protocol.Platform) { return a.store.DeviceName(), a.osName },
+		Lookup:      a.lookupPeer,
+		IsTrusted:   a.store.IsTrusted,
+		DownloadDir: a.store.DownloadDir,
+		WorkDir:     dir,
+		OnChange:    a.onRenderChange,
+		Logf:        a.logf,
+	})
+	if !a.ephemeral {
+		a.renders.CleanStale()
+	}
 }
 
 // identitySigner returns the identity's private key, which signs this device's
@@ -556,6 +610,7 @@ func (a *App) start() error {
 		a.writeRuntime()
 		a.refreshWarningsAsync()
 		a.reconcileLaunchAtLogin()
+		a.goBackground(a.refreshBlender)
 	}
 	if len(a.opts.Stage) > 0 {
 		if _, err := a.Stage(a.opts.Stage); err != nil {
@@ -725,6 +780,13 @@ func (a *App) onSettingsChanged(old, cur config.Settings) {
 	if old.FirstRunDone != cur.FirstRunDone {
 		flags |= dirtyEnv
 	}
+	if old.BlenderPath != cur.BlenderPath && a.finder != nil {
+		a.finder.Forget()
+		a.goBackground(a.refreshBlender)
+	}
+	if old.RenderEnabled != cur.RenderEnabled && a.helper != nil {
+		a.helper.SettingsChanged()
+	}
 	a.markDirty(flags)
 }
 
@@ -876,6 +938,9 @@ func (a *App) shutdown() {
 	a.removeRuntime()
 	a.cancel()
 	a.share.disable(false)
+	if a.renders != nil {
+		a.renders.Close() // tells the helpers while the network still works
+	}
 	a.hub.close()
 	if a.uiSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -904,6 +969,9 @@ func (a *App) shutdown() {
 		if err := a.server.Close(); err != nil {
 			a.logf("closing the peer server: %v", err)
 		}
+	}
+	if a.helper != nil {
+		a.helper.Close() // stops Blender and deletes the job files
 	}
 	close(a.loopStop)
 	a.loops.Wait()

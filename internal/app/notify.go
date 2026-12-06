@@ -126,7 +126,7 @@ func (a *App) handleQueued(q queuedEvent) {
 // state in sync.
 func (a *App) updateCounters() {
 	pending := a.mgr.PendingCount()
-	busy := a.mgr.ActiveCount() > 0
+	busy := a.mgr.ActiveCount() > 0 || a.renderActive()
 	a.mu.Lock()
 	badgeChanged := pending != a.lastBadge
 	busyChanged := busy != a.busy

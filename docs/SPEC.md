@@ -73,6 +73,7 @@ internal/platform/      OS integration (windows/launch/notify/...)
 internal/tray/          tray icon (windows/linux via fyne systray)
 internal/config/        settings persistence
 internal/app/           wiring, local API (HTTP+SSE), share server, CLI handoff
+internal/render/        rendering Blender files on another device (§9)
 web/                    embedded UI (embed.go + static/)
 macos/                  Swift shell sources, Info.plist
 scripts/                build + install scripts (and their Go tests), icon generator
@@ -716,7 +717,8 @@ the core is down (§8.1).
  "auto_accept_trusted":true,"copy_text_to_clipboard":true,"open_window_on_request":true,
  "notifications":true,"launch_at_login":false,
  "trusted_devices":[{"id":"…","name":"…","platform":"windows","added_at":"…"}],
- "manual_peers":["203.0.113.40:47474"]}
+ "manual_peers":["203.0.113.40:47474"],
+ "render_enabled":false,"blender_path":""}   // §9.1
 
 // TransferView = transfer.Snapshot (see internal/transfer for exact fields). "items" holds
 // the first 50 top-level items, "item_count" their total (0 in history written by older
@@ -747,7 +749,8 @@ the core is down (§8.1).
 
 // State (GET /api/local/state and SSE "hello")
 {"self":SelfView,"settings":Settings,"peers":[PeerView],"transfers":[TransferView],
- "staged":StagedView|null,"share":ShareInfo,"env":Env}
+ "staged":StagedView|null,"share":ShareInfo,"env":Env,
+ "renders":[RenderJobView]}   // §9.6
 ```
 
 ### 4.2 Endpoints
@@ -788,6 +791,8 @@ the core is down (§8.1).
 | POST | `/api/local/show` | → `{}` (bring the window up; used by CLI handoff) |
 | POST | `/api/local/quit` | → `{}` (graceful shutdown) |
 
+The render endpoints (`/api/local/render…`) are in §9.6.
+
 ### 4.3 SSE (`text/event-stream`)
 First event `hello` with the full State. Then:
 * `peers` → `[PeerView]` (whenever the set/info changes)
@@ -799,6 +804,7 @@ First event `hello` with the full State. Then:
 * `share` → ShareInfo
 * `env` → Env
 * `attention` → `{"reason":"request"|"staged"|"show"|"text","transfer_id"?}`
+* `render` → RenderJobView (§9.6)
 * comment `: ping` every 15 s.
 Clients reconnect automatically (EventSource) and re-sync from `hello`. Client kinds:
 `?client=desktop` is a desktop companion, `?client=cli` a command-line watcher
@@ -970,6 +976,8 @@ chimeralink trust <device> | untrust <device>
 chimeralink status | open | quit | version
 chimeralink open-url chimeralink://open | chimeralink://reveal/<transfer-id>
 chimeralink integrate [--remove]  Install/remove right-click menu integration.
+chimeralink render --on DEVICE [--frames …] [--format …] [--out DIR] [--no-pack] FILE.blend
+chimeralink render --check [--on DEVICE]   Render on another computer (§9.7).
 chimeralink install | uninstall   Windows/Linux per-user install (copy exe, shortcuts).
 ```
 Device targets (`send --to`, `trust`, `untrust`). A target that looks like a device ID
@@ -1109,6 +1117,8 @@ Firewall prompt appear once, for the final exe path.
   the download can be compared with the share dialog on the computer that shares it.
 * On Windows every helper process (PowerShell, etc.) is started hidden
   (`HideWindow` + `CREATE_NO_WINDOW`).
+* Rendering for other devices is opt-in, for trusted devices only, with a command line
+  the helper builds itself (§9.8).
 
 ---------------------------------------------------------------------------------------
 
@@ -1283,7 +1293,8 @@ same-instant double-start race.
   has a desktop session; it no longer asks a headless core to do it.
 * `chimeralink config` (list all), `chimeralink config get KEY`, `chimeralink config set KEY VALUE`
   for device_name, download_dir, receive_mode, auto_accept_trusted,
-  copy_text_to_clipboard, open_window_on_request, notifications. Uses the running core
+  copy_text_to_clipboard, open_window_on_request, notifications, render_enabled and
+  blender_path (§9.1). Uses the running core
   (PATCH /api/local/settings) or edits config.json (config.Store) when none runs.
 * `chimeralink install [--no-service] [--no-autostart | --autostart]` (Linux, Windows):
   platform.SelfInstallWith, which writes both units, enables them, (re)starts
@@ -1313,7 +1324,9 @@ same-instant double-start race.
 
 ### 8.5 Build & docs
 build.sh builds the Mac app (+zip) and Linux x64/arm64 by default; Windows only with
-`--with-windows` (the rsrc step runs only then). It needs Go 1.27.4 or newer, stops early
+`--with-windows` (the rsrc step runs only then). It also writes the Blender add-on as
+`chimeralink-blender.zip` (§9.10) with `go run ./blender/zipaddon`, built for the host,
+and lists it in SHA256SUMS.txt after the binaries. It needs Go 1.27.4 or newer, stops early
 when LICENSE or THIRD_PARTY_NOTICES.md is missing, copies both into the output folder and
 lists them in SHA256SUMS.txt after the install scripts (`shasum -a 256 -c` on a computer
 that holds only some of the files needs `--ignore-missing`). build-macos-app.sh puts them
@@ -1357,3 +1370,394 @@ SHA256SUMS.txt on the building Mac. Quarantine is cleared only on the installed 
 sources are never changed.
 Its tests are in scripts/install_macos_test.go (PATH stubs, temporary HOME, `--dest`,
 `LSREGISTER=/usr/bin/true`).
+
+---------------------------------------------------------------------------------------
+
+## 9. Rendering Blender files on other computers
+
+A computer can render the frames of a Blender file on other computers of the user's (and
+on itself) and get the pictures back. Stage 1 was the command line with one helper per
+job; stage 2 splits a render over several computers, this one included (§9.5), and adds
+the Render view of the window (§9.9) and a Blender add-on (§9.10). Collecting caches and
+other files that can't be packed, and turning the frames into a video, come later.
+
+### 9.0 What the user does
+* On the computer that renders (the **helper**): install Blender and turn rendering on
+  with `chimeralink config set render_enabled on`. It is off by default.
+* Both computers trust each other (`chimeralink trust`). A helper renders only for
+  devices it trusts, and a requester renders only on devices it trusts.
+* On the computer with the file (the **requester**): `chimeralink render --on "Linux PC"
+  scene.blend`. ChimeraLink packs the file with this computer's Blender, sends it, the
+  helper renders the frames, and they arrive in `<download dir>/<file name> frames/`
+  while the render runs.
+* `chimeralink render --check [--on DEVICE]` tells what Blender a computer has, which
+  GPU it renders with and whether it renders for this computer.
+* Several computers share a render: `--on` once per helper, and `--here` lets this
+  computer render too. The frames go out a few at a time, so faster computers render
+  more of them.
+* The window's Render view does the same without a terminal (§9.9), and the Blender
+  add-on starts a render of the open file from Blender (§9.10).
+
+### 9.1 Settings
+Two settings join the Settings shape (§4.1), PATCH /api/local/settings and
+`chimeralink config`:
+* `render_enabled` (bool, default false): let trusted devices render Blender files on
+  this computer.
+* `blender_path` (string, default ""): the Blender program to use; "" finds it (§9.2).
+  It must be empty or an absolute path (config.Validate: "blender_path must be a full
+  path"). On macOS an app bundle (`/Applications/Blender.app`) means its
+  `Contents/MacOS/Blender`. A running core checks a new value by running it with
+  `--version`: when that fails or prints no Blender version → 400 "That isn't a Blender
+  program: <reason>". `chimeralink config set blender_path PATH` makes PATH absolute
+  first.
+
+### 9.2 Finding Blender (internal/render)
+Places, in this order (each is used once, by its resolved real path):
+1. `blender_path`, when set (then nothing else is searched).
+2. macOS: `/Applications/Blender*.app`, `~/Applications/Blender*.app`.
+   Linux: `blender` on PATH, `/usr/bin/blender`, `/usr/local/bin/blender`,
+   `/snap/bin/blender`, `~/.local/bin/blender`, and `blender` in the folders
+   `/opt/blender*`, `~/blender*`, `~/Applications/blender*`, `~/.local/opt/blender*`,
+   `~/Downloads/blender*` (where Blender's own download unpacks).
+   Windows (untested): `blender.exe` on PATH and in `%ProgramFiles%\Blender Foundation\Blender*`.
+A candidate counts only when `<program> --version` (run with no other arguments, 20 s
+limit, at most 1 MiB of output) prints a first line beginning `Blender X.Y` (an
+optional `.Z` and anything after it). Results are cached by path, size and
+modification time. Installs are listed newest version first.
+
+The Blender for a file whose version is X.Y (`render.ReadBlendVersion`: the file
+header, `BLENDER-v405` before 5.0 and `BLENDER17-01v0502` from 5.0 on, also inside a
+gzip file; unknown for a zstd-compressed file): the newest install of X.Y, else the
+newest install of the oldest series newer than X.Y, else the newest install (the job
+then carries the note
+"<helper> has Blender A.B, older than the file's X.Y; it may not open it correctly").
+An unknown version picks the newest install.
+
+GPUs: the probe script (render/scripts/probe.py) lists the devices Cycles can use, in
+the order OptiX, CUDA, HIP, oneAPI, Metal; the first kind with a device is the one used.
+Results are cached per install. A device is shown as `<name> with <kind>`, for example
+`NVIDIA GeForce RTX 4080 with OptiX`; with none, Cycles renders on the CPU.
+
+### 9.3 Peer API additions (mutual TLS, like §2.3)
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /api/v1/render` | – | `RenderInfo` |
+| `POST /api/v1/render/jobs` | `RenderOffer` (≤ 1 MiB) | `OfferResponse` (`accepted` with a token, `declined` or `busy` with a reason, `error` with HTTP 400) |
+| `PUT /api/v1/render/jobs/{id}/blend?token=T` | the .blend's bytes; `Content-Length` = `blend_size` | `RenderStatus` once the file is stored |
+| `GET /api/v1/render/jobs/{id}?rev=R&from=N` | – | `RenderStatus`. Long-poll: answers at once when the job's `rev` is greater than R, else when it changes or after 20 s. `frames` lists the finished frames from index N on, at most 1000. |
+| `POST /api/v1/render/jobs/{id}/frames` | `{"frames":[FrameRange]}` (≤ 1 MiB) | `RenderStatus` (the job renders the new frames too); 400 for frames already given or over the limits, 409 `{"status":"error","reason":"the render job has ended"}` for an ended job |
+| `GET /api/v1/render/jobs/{id}/frames/{frame}` | – | the frame's file (`Content-Length`, `application/octet-stream`) |
+| `DELETE /api/v1/render/jobs/{id}` | – | 200 `{"status":"cancelled"}`: stops Blender and deletes the job's files |
+
+Only the device that offered a job can see, download or delete it; anyone else and
+unknown IDs get 404 `{"status":"error","reason":"unknown render job"}`. A core without
+a render helper (an ephemeral core, or an older version: then the whole route is
+unknown) answers 404 to every render path. `GET /api/v1/render` gives an untrusted
+caller only `{"enabled":false,"reason":"<name> only renders for trusted devices."}`.
+
+```jsonc
+// RenderInfo
+{"enabled":true,"reason":"",            // reason says why not when enabled is false
+ "blenders":["5.2.5"],                  // installs found, newest first
+ "devices":["NVIDIA GeForce RTX 4080 with OptiX"],
+ "busy":false}                          // rendering another job now
+
+// RenderOffer
+{"job_id":"…32 hex…","name":"orbit.blend","blend_size":184320000,
+ "blend_version":"5.2",                 // "" when unknown
+ "frames":[{"start":1,"end":240,"step":1}],
+ "format":"PNG"}                        // "" keeps the scene's image format
+
+// RenderStatus
+{"state":"waiting|rendering|idle|failed|cancelled","reason":"…","rev":17,
+ "blender":"5.2.5","device":"NVIDIA … with OptiX","engine":"CYCLES",
+ "notes":["…"],"frames_total":240,"frames_done":12,"from":0,
+ "frames":[{"frame":1,"size":1048576,"ext":".png"}],
+ "current_frame":13,"progress":0.42}    // current_frame omitted while none renders
+```
+A job is open-ended: `frames` of the offer are the first frames, the requester adds more
+with `POST …/frames`, and a job whose frames are all rendered is `idle` until frames are
+added or the requester deletes it. `frames_total` counts the frames given so far.
+Limits (protocol): offers ≤ 1 MiB; `blend_size` 1 B to 64 GiB; frames 0 to 1048574
+(Blender's `-f` reads a leading minus as "from the end", so stage 1 takes no negative
+frames); at most 1000 ranges and 100000 frames per job; `step` 1 to 1048574 (0 or
+absent means 1; a frame listed twice counts twice); `format` one of "", PNG, JPEG, OPEN_EXR, TIFF; `name` 1 to 255 bytes
+of valid UTF-8 without control characters, ending in `.blend` (any case).
+
+### 9.4 Helper
+An offer is answered, in this order: invalid → 400 `error`; `render_enabled` off →
+`declined` "<name> doesn't render for other devices. Turn on rendering there with:
+chimeralink config set render_enabled on"; sender not trusted → `declined` "<name> only
+renders for trusted devices."; no Blender → `declined` "Blender isn't installed on
+<name>."; a job already waits or renders → `busy` "<name> is already rendering.";
+free space in the work folder below `blend_size` + 1 GiB → `declined` "Not enough disk
+space on <name>."; else `accepted` with a 32-hex token. <name> is the helper's own
+device name. The helper's own device ID passes the `render_enabled` and trust checks:
+that is a render this computer takes part in (§9.5), which reaches the helper in the
+same process, never over the network.
+
+Files live in `<work>/jobs/<job id>/` (folders 0700, files 0600). `<work>` is
+`<user cache dir>/ChimeraLink/render-<first 8 hex of the device ID>` (Linux
+`$XDG_CACHE_HOME/chimeralink/…`, default `~/.cache/chimeralink/…`); a core removes
+`<work>/jobs` when it starts. The upload must start within 2 minutes of the answer
+(else the job is dropped: "The upload did not start in time"), is read with the 60 s
+stall timeout of §2.3, and must be exactly `blend_size` bytes. Then Blender runs:
+
+```
+<blender> -b -Y --factory-startup <job>/job.blend --python-exit-code 3 --python <job>/setup.py -f <frames> -- <job>/setup.json
+```
+* The command line is built by the helper from the validated offer only; the requester
+  never passes arguments or scripts. `-Y` keeps Blender's automatic Python scripts off,
+  `--factory-startup` skips the user's preferences, startup file and add-ons, and
+  `--python-exit-code 3` makes an error in ChimeraLink's script end Blender.
+* `<frames>` is Blender's list syntax (`1..240`, `1,3,5`). A frame list longer than 16
+  KiB is split over several runs of Blender, one after the other. Frames added later
+  (`POST …/frames`) are queued and rendered by further runs; the job is `idle` while it
+  has none left. Added frames must be valid frame ranges (§9.3) that the job doesn't have
+  yet, and the job's frames stay within the per-job limits.
+* setup.py (embedded, render/scripts/setup.py; setup.json gives it the output and extra
+  folders and the format) exits when its standard input closes (ChimeraLink went away);
+  turns on the GPU of §9.2 for Cycles (`scene.cycles.device = "GPU"`); switches the
+  OptiX denoiser to OpenImageDenoise when OptiX isn't the device in use; writes frames
+  as `<job>/out/frame_#######` with extensions, overwriting, without placeholders;
+  turns a video output (FFmpeg, `media_type` VIDEO in 5.x) into PNG frames unless the
+  offer named a format; points compositor File Output nodes into `<job>/extra/<n>/`
+  (they are not sent back in stage 1: the job carries a note); refuses stereo 3D
+  (multiview) output ("Stereo 3D output isn't supported yet."); prints `CHIMERALINK
+  BLENDER|DEVICE|ENGINE|NOTE|START|FRAME|ERROR …` lines, FRAME after each written frame
+  (from a `render_write` handler).
+* Blender runs with its environment minus `PYTHON*` variables, in `<job>`, with the
+  standard input a pipe that ChimeraLink holds, at a lower priority (nice 10 on unix).
+  Its standard output and error are read line by line (lines over 64 KiB are cut):
+  progress comes from `Fra: N` with `Sample A/B` (Cycles) or `Rendering A / B samples`
+  (EEVEE); the last 40 lines are kept for errors.
+* A finished frame's file must be a regular file directly in `<job>/out`, named for
+  that frame. A run that exits 0 after writing all its frames lets the job go on (or
+  become `idle`); anything else ends the job `failed` with the last `CHIMERALINK ERROR`
+  text, else the last line that contains "Error" (but not Blender's "Not freed memory
+  blocks" report), else "Blender stopped (exit code N)." or "Blender didn't render frame
+  N."
+* Cancelling (DELETE, rendering turned off, the requester gone, quitting) closes
+  Blender's standard input and sends SIGINT to its process group; SIGKILL follows 10 s
+  later.
+* A job that no request of its requester touched for 30 minutes is cancelled and its
+  files are deleted (the requester went away); so is an ended or idle one.
+* While a job renders, the computer is kept awake (§0) and the user gets a notification
+  "<requester> is rendering <file> on this computer" (setting `notifications`); the log
+  gets one line when a job starts and one when it ends.
+* Turning `render_enabled` off cancels the running jobs of other devices (reason
+  "Rendering was turned off on <name>."); this computer's own renders (§9.5) go on.
+
+### 9.5 Requester
+1. **Preparing.** The file must be a readable regular file whose name ends in `.blend`.
+   With a Blender on this computer (picked for the file's version, §9.2; for a file
+   whose version the header doesn't tell, with several installs, an inspect run of the
+   newest learns it first, since packing saves the copy in the packing Blender's
+   format), render/scripts/pack.py opens it (`-b -Y --factory-startup
+   --python-exit-code 3`), reads the active scene (frame
+   range and step, engine, image format, the file's version) and, unless `--no-pack`,
+   packs linked libraries and every resource Blender can pack, makes the other paths
+   absolute and saves a compressed copy in `<work>/requests/<job id>/`; the original is
+   never changed. Paths still not packed are listed as a note ("2 files aren't packed,
+   so <helper> won't have them: …", at most 5 named). Without Blender here the file is
+   sent as it is, and `--frames` is required ("Blender isn't on this computer, so
+   ChimeraLink can't read the file's frames. Give them with --frames."). Frames default
+   to the scene's range and step. A core removes entries of `<work>/requests` older
+   than two days when it starts.
+2. **Lanes.** Every computer taking part is a *lane*: each helper given (online and
+   trusted, as in §9.6), plus this computer with `here` (through its own Helper, in the
+   same process: an ephemeral core has none, so `here` needs the running app). The
+   lanes work at the same time. A lane offers its first frames with `POST
+   /api/v1/render/jobs` at the helper's addresses (the next address only for
+   `peer.ErrUnreachable`, as in §2.4), sends the packed file (the PUT, with progress)
+   and then asks for more frames each time its frames are rendered (`POST …/frames`).
+   A helper without the render routes → "<helper> has an older ChimeraLink that can't
+   render. Update it there." Declined, busy, a failed upload or a failed job end that
+   lane with the helper's reason; its frames that weren't saved go back to the others.
+3. **Frames.** The frames are handed out in order. With one lane left it gets all the
+   frames that are left at once (one run of Blender); otherwise a lane gets 2 frames
+   first, then about 90 seconds' worth by its own pace so far (1 to 50 frames), and never
+   more than half of its share of the frames left (frames left ÷ (2 × lanes), at least
+   1), so the last frames don't wait for a slow computer. A lane that has nothing to do
+   waits, still long-polling its helper, until frames come back from a lane that ended
+   or the render is complete.
+4. **Rendering**: each lane long-polls its helper and downloads every finished frame
+   while the render runs, one at a time, into `<out>/.chimeralink-partial-<job id>/`,
+   then moves it to `<out>/<file name without .blend>_<frame, at least 4
+   digits><ext>` (replacing a file of that name). `<out>` is `--out DIR` (created if
+   needed), else `<download dir>/<file name without .blend> frames` made unique (`…
+   frames (1)`). Network failures are retried every 2 s for up to 5 minutes, then the
+   lane ends "Lost the connection to <helper>."
+5. **Done** once every frame is here; then each lane sends `DELETE` (best effort). When
+   every lane has ended before that, the job fails: with one lane, with its reason; with
+   several, with the lanes' reasons one after another (each a sentence that names its
+   computer). Cancelling sends `DELETE` to every
+   helper (3 s) and keeps the frames already saved. The partial folder and the packed
+   copy are removed in every case.
+
+### 9.6 Local API
+| Method | Path | Body → Response |
+|---|---|---|
+| POST | `/api/local/render` | `{"peer_ids"?:[…],"peer_id"?,"here"?:bool,"path","frames"?:"1-240x2,300","format"?:"png\|jpeg\|exr\|tiff","out_dir"?,"no_pack"?:bool}` → `{"job_id"}`. At least one helper or `here`. Every helper must be online and trusted (else 400 "<name> isn't a trusted device. Rendering uses only trusted devices: run chimeralink trust <name> here, and trust this computer there."); `here` needs Blender on this computer and a core with a Helper (else 400 "This computer can't render: …"). |
+| POST | `/api/local/render/{id}/cancel` | → `{}` |
+| POST | `/api/local/render/{id}/reveal` | → `{}` (shows the output folder in the file manager; 409 before it exists) |
+| POST | `/api/local/render/addon` | → `{"path"}`: saves the Blender add-on (§9.10) as `<download dir>/chimeralink-blender.zip`, replacing an earlier copy (written to a temporary file first), and shows it in the file manager |
+| POST | `/api/local/render/check` | `{"peer_id"?}` → `RenderCheck`: `{"id","name","self":bool,"enabled","reason","blenders":[{"version","path"?}],"devices":[…],"busy"}` (paths only for this computer) |
+| POST | `/api/local/render/candidates` | → `[RenderCheck]`: this computer first (`enabled` = it has Blender, whatever `render_enabled` says: a render of its own), then every trusted online device, checked at the same time (at most 20 s each; "Couldn't reach <name>." otherwise) |
+| POST | `/api/local/render/inspect` | `{"path"}` → `RenderScene` `{"file","path","version","scene","frame_start","frame_end","frame_step","engine","format","media_type","resolution_x","resolution_y","fps","unpacked":[…],"blender"}` from pack.py's inspect mode (§9.5). 409 "Blender isn't installed on this computer." without one; 400 for a path that isn't a readable `.blend` file; 422 with Blender's reason when it can't read the file. |
+
+`POST /api/local/pick` (§4.2) also takes mode `render-file` (one file) and
+`render-folder` (one folder): they only return `{"paths"}`, never stage or send.
+`Env` gains `"blender":bool`: Blender was found on this computer (looked up when the core
+starts and again when `blender_path` changes; the window shows its Render view when
+this is true, a render job exists or `render_enabled` is on).
+
+`State.renders` lists the render jobs this core started (newest first, kept in memory
+until it stops) as `RenderJobView`; SSE `render` → `RenderJobView` on every change
+(progress at most 4 times a second per job; a change that comes sooner is sent when
+the quarter second is over):
+```jsonc
+{"id":"…","file":"orbit.blend","path":"/Users/…/orbit.blend",
+ "frames":"1-240",                      // the frames to render, once known
+ "state":"preparing|sending|rendering|done|failed|cancelled","reason":"",
+ "frames_total":240,"frames_rendered":12,"frames_saved":11,"bytes_total":184320000,
+ "out_dir":"/Users/…/Downloads/orbit frames","local_blender":"5.2.2",
+ "engine":"CYCLES","notes":[],
+ "lanes":[{"id":"…","name":"Linux PC","platform":"linux","here":false,
+           "state":"starting|sending|rendering|idle|done|failed","reason":"",
+           "blender":"5.2.5","device":"NVIDIA … with OptiX",
+           "frames_rendered":8,"frames_saved":7,"current_frame":13,"frame_progress":0.42,
+           "bytes_sent":0,"bytes_per_sec":0,"sec_per_frame":3.1,
+           "saved":"1-7","chunk":"13-14"}],   // FormatFrames of the frames saved / given now
+ "started_at":"…","finished_at":"…","rev":31}
+```
+
+### 9.7 CLI
+```
+chimeralink render [--on DEVICE]... [--here] [--frames 1-240x2,300]
+                   [--format png|jpeg|exr|tiff] [--out DIR] [--no-pack]
+                   [--detach] [--json] FILE.blend
+chimeralink render --check [--on DEVICE]
+chimeralink render --list [--json]
+chimeralink render --watch JOB [--json]
+chimeralink render --cancel JOB
+```
+DEVICE is resolved like `send --to` (§6); `--on` may be given several times, and `--here`
+lets this computer render too (it needs the running app, not an ephemeral core). Uses
+the running core, else an ephemeral one. Prints `Preparing <file> with Blender
+<version>...` (only with a Blender here), `Sending <file> (<size>) to <helpers>...`
+(then percent and speed on a terminal), and once a lane's Blender starts `<lane>
+renders with Blender <version>, <device>`; then, on a terminal, a redrawn `<N> of <M>
+frames saved` (with each lane's count after it when there are several, `rendering
+frame <F> (<P>%)` with one), otherwise one `Saved <N> of <M> frames` line per saved
+frame. At the end `Rendered <M> frames on <lanes> in <time>. Saved in <out>` (exit 0);
+failures exit 1 with the reason (and how many frames were saved where); Ctrl-C cancels
+the job on every computer (exit 1). Notes print to stderr as `Note: …`; a lane that ends
+early prints `Note: <lane> stopped: <reason>`.
+* `--json` prints every update as one RenderJobView per line instead (nothing else on
+  standard output); `--detach` starts the job and prints its ID (`{"job_id":…}` with
+  `--json`), then exits 0 while the job goes on in the core.
+* `--watch JOB` (an ID or the beginning of one, of a job of the running core) follows a
+  job like a render does; Ctrl-C only stops watching (`Stopped watching; the render goes
+  on.`). `--cancel JOB` cancels one.
+* `--check` prints whether the computer renders (for this one), its Blender versions
+  (with paths for this computer) and GPUs; it exits 0 when the computer renders, else 1.
+  `--list` prints the candidates of §9.6 (`--json`: the RenderCheck list); without the
+  running app it looks for devices for 3 s first, like `devices`.
+* `--detach`, `--watch` and `--cancel` use only the running app (a detached job must
+  outlive the command, and the others act on the app's jobs): without it they exit 1
+  with "ChimeraLink isn't running: start it, then try again".
+
+### 9.8 Security
+* Rendering is off unless the helper's user turns it on, and then only for trusted
+  devices. A device allowed to render can make the helper's Blender read any file
+  Blender can open there (a texture or library given by absolute path) and gets the
+  rendered pictures back; Blender also isn't hardened against hostile files. The README
+  says to turn rendering on only for one's own computers.
+* The helper builds Blender's command line itself (§9.4); frames, format and sizes are
+  validated; nothing from the requester reaches a shell, and its file name is used for
+  display only.
+* Job files stay inside `<work>/jobs/<id>`; frame files are served only from
+  `<work>/jobs/<id>/out`, to the job's requester.
+
+### 9.9 The Render view (web UI)
+A fourth mode button, **Render** (between Activity and Settings), shows when `env.blender`
+is true, `state.renders` isn't empty or `render_enabled` is on.
+* **New render** panel: the `.blend` file (*Choose file…*: the macOS shell's `pickFiles`
+  bridge, else `POST /api/local/pick` mode `render-file`; in the macOS app a `.blend`
+  dropped on the window while the Render view shows becomes the file, through
+  `takeDroppedPaths`). The core inspects it (`/api/local/render/inspect`) and the panel
+  shows the scene (name, engine, resolution, frames, image format) and the files that
+  won't be packed. The frames (filled with the scene's range), the image format (the
+  scene's, PNG, JPEG, OpenEXR or TIFF) and the output folder (*Change…*: the shell's
+  `pickFolder` or mode `render-folder`; *Default* goes back to `<download dir>/<name>
+  frames`) can be changed. **Computers** lists `/api/local/render/candidates` (fetched
+  when the view opens and with *Refresh*): a tick box per computer, its Blender and GPU,
+  and why it can't render when it can't (its box then can't be ticked). *Render* starts
+  the job and keeps the choices for the next render of the window.
+* **Renders**: one card per job of `state.renders`, newest first: the file, its state
+  and reason, a progress bar of the frames saved, one row per lane (an LED in the lane's
+  colour, its name, Blender and GPU, frames saved, the frame it renders and how far, or
+  why it ended), the notes, and a frame grid: one LED dot per frame (frames are grouped
+  when there are more than 480, a dot then lighting once all its frames are saved) lit in
+  the colour of the lane that rendered it, amber while given to a lane, dark while
+  waiting. *Cancel* while it runs; *Show in Finder* (Files on Linux) once the output
+  folder exists. In a cancelled job, a lane that the cancel stopped (`failed` without a
+  reason) shows its frames, not a failure.
+* **From inside Blender**, below the renders: *Get the Blender add-on* saves it in the
+  download folder (`/api/local/render/addon`), which shows it in Finder or Files, and says
+  how to install it (drag it onto Blender's window, or *Edit › Preferences › Get
+  Extensions › Install from Disk*).
+* Settings gets a **Rendering** panel: the `render_enabled` switch ("Let my trusted
+  devices render Blender files on this computer") and which Blender this computer has
+  (`/api/local/render/check` without a device).
+Names, reasons, notes and paths are shown with textContent only.
+
+### 9.10 Blender add-on (blender/chimeralink_render)
+A Blender extension for Blender 4.2 or later (`blender_manifest.toml`: id
+`chimeralink_render`, MIT, permissions `network` and `files`). The Go package
+`chimeralink/blender` embeds its files (named one by one: a pattern would leave out
+`__init__.py` and could take in `__pycache__`) and zips them with the manifest at the
+root of the zip, in name order, with a fixed time and mode 0644, so the zip comes out the
+same every time. The app saves it with *Get the Blender add-on* (§9.9) and build.sh
+writes it as `chimeralink-blender.zip` next to the other builds (§8.5). It is installed
+by dragging the zip onto Blender's window, or with *Edit › Preferences › Get Extensions
+› Install from Disk*.
+
+It talks to ChimeraLink only through the `chimeralink` command, so Blender never sees the
+app's token. The command is the one set in the add-on's preferences, else `chimeralink`
+on the PATH, else `~/.local/bin/chimeralink`,
+`/Applications/ChimeraLink.app/Contents/MacOS/chimeralink-core` or the same in
+`~/Applications` (Blender started from the Dock or a desktop launcher often has a short
+PATH). When the command fails, the add-on shows its own message (the last `chimeralink:
+…` line it printed).
+* A **ChimeraLink** panel in the Output properties lists the computers of `render --list
+  --json`, fetched in a thread the first time the panel shows and with *Refresh*: a tick
+  per computer that can render (all ticked at first; the ticks last until Blender
+  quits), its Blender and GPU, or why it can't render. *Open ChimeraLink* runs
+  `chimeralink` without arguments, which shows the window and starts the app when it
+  isn't running.
+* **Frames**: the scene's (`--frames <start>-<end>`, with `x<step>` for a step) or only
+  the current frame. ChimeraLink renders frames from 0 up.
+* *Render on My Computers* (also at the end of the Render menu) refuses a file that was
+  never saved ("Save the file first."); asks before going on when simulations aren't
+  baked into the file (rigid bodies, cloth, soft bodies, dynamic paint, particles and
+  hair dynamics whose point cache isn't baked or is baked to disk, and fluid domains,
+  whose cache is a folder of files), since each computer would simulate its own frames;
+  saves the file when it has unsaved changes; then, in a thread, runs `chimeralink render
+  --detach --json [--here] [--on <device ID>]… --frames … FILE` (`--here` for this
+  computer; before the list was loaded it lists first and takes every computer that can
+  render) and follows the job with `chimeralink render --watch JOB --json`.
+* Below it the panel shows the job: the file, a progress bar with the state and the frames
+  saved, one line per computer (its frames, the frame it renders and how far, or why it
+  stopped), the notes, *Cancel* (`render --cancel JOB`) while it runs and *Show Frames*
+  once the output folder exists. A new render takes the place of the one shown. Quitting
+  Blender only stops following the job: the render goes on in ChimeraLink, whose window
+  shows it.
+* chimeralink_render/cli.py (running the command and reading its JSON) imports nothing
+  from Blender: blender/tests/test_cli.py tests it with plain Python and a fake
+  `chimeralink` script (`go test ./blender/` runs it when python3 is installed).
+  blender/tests/test_addon.py installs the zip in Blender's background mode with an empty
+  user folder (`BLENDER_USER_RESOURCES`) and drives the operators and the panel with the
+  fake command; `go test ./blender/` runs it, after Blender's `extension validate`, when
+  `CHIMERALINK_TEST_BLENDER` names Blender's program (`make test-blender BLENDER=…`).

@@ -106,6 +106,7 @@ type Server struct {
 	trust  TrustChecker    // nil: every sender counts as untrusted
 	pre    OfferPrechecker // nil: every offer is read
 	sas    SASHandler      // nil: no transfer takes a verification nonce
+	render RenderHandler   // nil: the render routes answer 404 (guarded by mu)
 	logf   func(format string, args ...any)
 	timing serverTiming
 
@@ -150,7 +151,8 @@ func NewServer(id *identity.Identity, h Handler, logf func(format string, args .
 // routes set their own rolling deadlines, so uploads may take as long as they need).
 // Routes: GET /api/v1/info, POST /api/v1/transfers, PUT /api/v1/transfers/{id}/data,
 // GET /api/v1/transfers/{id}, DELETE /api/v1/transfers/{id},
-// POST /api/v1/transfers/{id}/sas. Anything else → 404.
+// POST /api/v1/transfers/{id}/sas, and the render routes (SetRenderHandler; 404 without
+// a RenderHandler). Anything else → 404.
 //
 // Connections: at most 32 at a time from one remote IP address (256 for 10 minutes
 // after a trusted device identified itself on it) and 1024 in total, counted when they
@@ -306,6 +308,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET "+protocol.PathTransfers+"/{id}", s.authed(s.handleStatus))
 	mux.HandleFunc("DELETE "+protocol.PathTransfers+"/{id}", s.authed(s.handleCancel))
 	mux.HandleFunc("POST "+protocol.PathTransfers+"/{id}/sas", s.authed(s.handleSAS))
+	s.renderRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, errorBody("not found"))
 	})

@@ -142,6 +142,8 @@ func (c *cli) run(args []string) int {
 		return c.cmdServe(cargs)
 	case "send":
 		return c.cmdSend(cargs)
+	case "render":
+		return c.cmdRender(cargs)
 	case "devices":
 		return c.cmdDevices(cargs)
 	case "accept":
@@ -444,6 +446,13 @@ Usage:
                                      window
   chimeralink devices [--wait 3s] [--json]
                                      List nearby devices
+  chimeralink render --on DEVICE FILE.blend
+                                     Render a Blender file's frames on other computers
+                                     of yours and get them back (--on again for more
+                                     computers, --here to render here too; also
+                                     --frames, --format, --out; see render -h)
+  chimeralink render --list          Show which computers can render, with which
+                                     Blender and GPU (--check --on DEVICE for one)
   chimeralink accept ID [--trust]    Accept an incoming transfer (ID prefix is enough)
   chimeralink decline ID             Decline an incoming transfer
   chimeralink trust DEVICE           Always accept transfers from DEVICE

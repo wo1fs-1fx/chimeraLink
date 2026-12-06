@@ -148,7 +148,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
     name: os === 'windows' ? 'Living Room PC' : linux ? 'Linux Laptop' : 'My MacBook Pro',
     platform: os,
     kind: 'laptop',
-    version: '1.0.1',
+    version: '1.1.0',
     port: 47474,
     receive: 'everyone',
     addresses: ['203.0.113.23'],
@@ -162,7 +162,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
       name,
       platform,
       kind,
-      version: '1.0.1',
+      version: '1.1.0',
       receive: 'everyone',
       trusted: false,
       source: 'broadcast',
@@ -197,6 +197,8 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
     open_window_on_request: true,
     notifications: true,
     launch_at_login: false,
+    render_enabled: false,
+    blender_path: '',
     trusted_devices: [{ id: buddy.id, name: buddy.name, platform: buddy.platform, added_at: iso(now - 9 * 86400e3) }],
     manual_peers: ['203.0.113.50:47474'],
   };
@@ -211,7 +213,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
   const env = {
     os,
     shell: service ? 'headless' : 'browser',
-    version: '1.0.1',
+    version: '1.1.0',
     ui_port: 47475,
     peer_port: 47474,
     first_run: firstRun,
@@ -222,6 +224,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
     networking: !(os === 'windows' && firstRun),
     service, // the systemd background service: Settings shows how to stop it instead of Quit
     instance: randomHex(16), // per core process; a relaunch gets a new one
+    blender: !empty, // Blender on this computer: the Render view shows
   };
 
   let staged = {
@@ -417,6 +420,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
       staged: offline() ? null : staged,
       share,
       env,
+      renders: [...renders.values()].reverse(),
     });
   }
 
@@ -755,7 +759,7 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
 
   function patchSettings(body) {
     if (!body || typeof body !== 'object') fail(400, 'Expected a JSON object.');
-    const keys = ['device_name', 'download_dir', 'receive_mode', 'auto_accept_trusted', 'copy_text_to_clipboard', 'open_window_on_request', 'notifications', 'launch_at_login'];
+    const keys = ['device_name', 'download_dir', 'receive_mode', 'auto_accept_trusted', 'copy_text_to_clipboard', 'open_window_on_request', 'notifications', 'launch_at_login', 'render_enabled', 'blender_path'];
     for (const k of Object.keys(body)) if (!keys.includes(k)) fail(400, `Unknown setting "${k}".`);
     if ('device_name' in body) {
       const name = String(body.device_name).trim();
@@ -774,9 +778,10 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
       settings.receive_mode = body.receive_mode;
       self.receive = body.receive_mode;
     }
-    for (const k of ['auto_accept_trusted', 'copy_text_to_clipboard', 'open_window_on_request', 'notifications', 'launch_at_login']) {
+    for (const k of ['auto_accept_trusted', 'copy_text_to_clipboard', 'open_window_on_request', 'notifications', 'launch_at_login', 'render_enabled']) {
       if (k in body) settings[k] = Boolean(body[k]);
     }
+    if ('blender_path' in body) settings.blender_path = String(body.blender_path ?? '');
     emit('settings', settings);
     if ('device_name' in body || 'receive_mode' in body) emit('self', self);
     return clone(settings);
@@ -929,6 +934,139 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
     return {};
   }
 
+  // ---- rendering Blender files (docs/SPEC.md §9.9): a finished render and one that
+  // renders on this computer and the Linux PC (the trusted buddy), frames arriving.
+  const blenderPC = makePeer('3c8a5d21', 'Linux PC', 'linux', 'laptop', { trusted: true, address: '203.0.113.44:47474' });
+  if (!empty) {
+    peers.push(blenderPC);
+    settings.trusted_devices.push({ id: blenderPC.id, name: blenderPC.name, platform: blenderPC.platform, added_at: iso(now - 3 * 86400e3) });
+  }
+  const renders = new Map();
+  const hereLane = (extra) => ({
+    id: self.id, name: self.name, platform: os, here: true, state: 'rendering', reason: '',
+    blender: '5.2.2', device: linux ? 'NVIDIA GeForce RTX 4080 with OptiX' : 'Apple M3 Max (GPU - 30 cores) with Metal',
+    frames_rendered: 0, frames_saved: 0, frame_progress: 0, bytes_sent: 0, bytes_per_sec: 0, sec_per_frame: 0,
+    saved: '', chunk: '', ...extra,
+  });
+  const pcLane = (extra) => ({
+    id: blenderPC.id, name: blenderPC.name, platform: 'linux', here: false, state: 'rendering', reason: '',
+    blender: '5.2.5', device: 'NVIDIA GeForce RTX 4080 with OptiX',
+    frames_rendered: 0, frames_saved: 0, frame_progress: 0, bytes_sent: 0, bytes_per_sec: 0, sec_per_frame: 0,
+    saved: '', chunk: '', ...extra,
+  });
+  function newRender(fields) {
+    const job = {
+      id: randomHex(32), file: 'orbit.blend', path: `${home}${sep}Projects${sep}orbit.blend`, frames: '1-120',
+      state: 'rendering', reason: '', frames_total: 120, frames_rendered: 0, frames_saved: 0, bytes_total: 184 * MB,
+      out_dir: `${downloads}${sep}orbit frames`, local_blender: '5.2.2', engine: 'CYCLES', notes: [],
+      lanes: [hereLane(), pcLane()], started_at: iso(Date.now()), rev: 1, ...fields,
+    };
+    renders.set(job.id, job);
+    return job;
+  }
+  function emitRender(job) {
+    job.rev += 1;
+    emit('render', job);
+  }
+  const ranges = (frames) => {
+    const sorted = [...frames].sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < sorted.length; ) {
+      let j = i;
+      while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j++;
+      out.push(i === j ? String(sorted[i]) : `${sorted[i]}-${sorted[j]}`);
+      i = j + 1;
+    }
+    return out.join(',');
+  };
+  /** Moves a job along: each lane renders a few frames at a time at its own pace. */
+  function runRender(job, first, last) {
+    const pending = [];
+    for (let f = first; f <= last; f++) pending.push(f);
+    const saved = job.lanes.map(() => []);
+    const paces = job.lanes.map((l) => (l.here ? 900 : 650));
+    job.lanes.forEach((lane, i) => {
+      let chunk = [];
+      const step = () => {
+        if (job.state !== 'rendering') return;
+        if (!chunk.length) {
+          chunk = pending.splice(0, i === 0 ? 3 : 4);
+          if (!chunk.length) {
+            lane.state = 'done';
+            lane.chunk = '';
+            lane.current_frame = undefined;
+            if (job.lanes.every((l) => l.state === 'done')) {
+              job.state = 'done';
+              job.finished_at = iso(Date.now());
+            }
+            emitRender(job);
+            return;
+          }
+          lane.chunk = ranges(chunk);
+        }
+        const f = chunk.shift();
+        saved[i].push(f);
+        lane.frames_saved = saved[i].length;
+        lane.frames_rendered = saved[i].length;
+        lane.saved = ranges(saved[i]);
+        lane.chunk = ranges(chunk);
+        lane.current_frame = chunk.length ? chunk[0] : undefined;
+        lane.frame_progress = 0.35;
+        job.frames_saved = saved.reduce((n, s) => n + s.length, 0);
+        job.frames_rendered = job.frames_saved;
+        emitRender(job);
+        setTimeout(step, paces[i] * (0.8 + Math.random() * 0.4));
+      };
+      setTimeout(step, 400 + i * 200);
+    });
+  }
+  if (!empty) {
+    newRender({
+      file: 'turntable.blend', frames: '1-48', frames_total: 48, frames_rendered: 48, frames_saved: 48, state: 'done',
+      out_dir: `${downloads}${sep}turntable frames`, started_at: iso(now - 26 * 60e3), finished_at: iso(now - 19 * 60e3),
+      lanes: [hereLane({ state: 'done', frames_saved: 20, frames_rendered: 20, saved: '1-8,17-28' }), pcLane({ state: 'done', frames_saved: 28, frames_rendered: 28, saved: '9-16,29-48' })],
+    });
+    const running = newRender({ started_at: iso(now - 40e3) });
+    setTimeout(() => runRender(running, 1, 120), 800);
+  }
+  function renderCandidates() {
+    const list = [
+      { id: self.id, name: self.name, platform: os, self: true, enabled: true, reason: '', blenders: [{ version: '5.2.2', path: '/Applications/Blender.app/Contents/MacOS/Blender' }], devices: [hereLane().device], busy: false },
+    ];
+    if (!offline()) {
+      list.push({ id: blenderPC.id, name: blenderPC.name, platform: 'linux', self: false, enabled: true, reason: '', blenders: [{ version: '5.2.5' }], devices: ['NVIDIA GeForce RTX 4080 with OptiX'], busy: false });
+      list.push({ id: buddy.id, name: buddy.name, platform: buddy.platform, self: false, enabled: false, reason: `${buddy.name} doesn't render for other devices. Turn on rendering there with: chimeralink config set render_enabled on`, blenders: [], devices: [], busy: false });
+    }
+    return list;
+  }
+  function startRender(body) {
+    const path = String(body?.path ?? '');
+    if (!/\.blend$/i.test(path)) fail(400, 'Choose a Blender file (its name ends in .blend).');
+    const ids = Array.isArray(body?.peer_ids) ? body.peer_ids : [];
+    const lanes = [];
+    if (body?.here) lanes.push(hereLane({ state: 'starting' }));
+    if (ids.includes(blenderPC.id)) lanes.push(pcLane({ state: 'starting' }));
+    if (!lanes.length) fail(400, 'Choose at least one computer to render on.');
+    const file = path.split(/[\\/]/).pop();
+    const frames = String(body?.frames || '1-60');
+    const m = /^(\d+)-(\d+)$/.exec(frames);
+    const first = m ? Number(m[1]) : 1;
+    const last = m ? Number(m[2]) : 60;
+    const job = newRender({
+      file, path, frames: `${first}-${last}`, frames_total: last - first + 1, state: 'preparing', lanes,
+      out_dir: '', started_at: iso(Date.now()),
+    });
+    emitRender(job);
+    setTimeout(() => {
+      job.state = 'rendering';
+      job.out_dir = body?.out_dir || `${downloads}${sep}${file.replace(/\.blend$/i, '')} frames`;
+      for (const l of job.lanes) l.state = 'rendering';
+      emitRender(job);
+      runRender(job, first, last);
+    }, 1200);
+    return { job_id: job.id };
+  }
+
   const routes = [
     ['GET', /^\/api\/local\/ping$/, () => ({ ok: true, pid: 4242, version: env.version })],
     ['GET', /^\/api\/local\/state$/, () => fullState()],
@@ -986,6 +1124,31 @@ export function createMockApi({ firstRun = false, os = 'macos', empty = false } 
     ['POST', /^\/api\/local\/first-run$/, ({ body }) => firstRunDone(body)],
     ['POST', /^\/api\/local\/show$/, () => ({})],
     ['POST', /^\/api\/local\/quit$/, () => quit()],
+    ['POST', /^\/api\/local\/render$/, ({ body }) => startRender(body)],
+    ['POST', /^\/api\/local\/render\/candidates$/, () => renderCandidates()],
+    ['POST', /^\/api\/local\/render\/check$/, () => renderCandidates()[0]],
+    ['POST', /^\/api\/local\/render\/inspect$/, ({ body }) => {
+      const path = String(body?.path ?? '');
+      if (!/\.blend$/i.test(path)) fail(400, 'Choose a Blender file (its name ends in .blend).');
+      return {
+        file: path.split(/[\\/]/).pop(), path, version: '5.2', scene: 'Scene', frame_start: 1, frame_end: 120, frame_step: 1,
+        engine: 'CYCLES', format: 'PNG', media_type: 'IMAGE', resolution_x: 1920, resolution_y: 1080, fps: 24,
+        unpacked: [`${home}${sep}Projects${sep}cache${sep}smoke_0001.vdb`], blender: '5.2.2',
+      };
+    }],
+    ['POST', /^\/api\/local\/render\/([0-9a-f]{32})\/cancel$/, ({ m }) => {
+      const job = renders.get(m[1]);
+      if (!job) fail(400, "That render doesn't exist any more.");
+      if (!['done', 'failed', 'cancelled'].includes(job.state)) {
+        job.state = 'cancelled';
+        job.finished_at = iso(Date.now());
+        for (const l of job.lanes) if (l.state !== 'done') l.state = 'failed';
+        emitRender(job);
+      }
+      return {};
+    }],
+    ['POST', /^\/api\/local\/render\/addon$/, () => ({ path: `${settings.download_dir}${sep}chimeralink-blender.zip` })],
+    ['POST', /^\/api\/local\/render\/([0-9a-f]{32})\/reveal$/, ({ m }) => (renders.get(m[1])?.out_dir ? {} : fail(409, 'No frames have arrived yet.'))],
   ];
 
   if (empty) {

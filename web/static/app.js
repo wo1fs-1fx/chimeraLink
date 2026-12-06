@@ -25,6 +25,7 @@
 import {
   ApiError,
   FLASH_MS,
+  LANE_COLOURS,
   MAX_FILES,
   MAX_PATH_DEPTH,
   MAX_TEXT_BYTES,
@@ -42,6 +43,7 @@ import {
   formatBytes,
   formatETA,
   formatSpeed,
+  frameGrid,
   glyphFor,
   hmacSha256Hex,
   insertPath,
@@ -52,10 +54,12 @@ import {
   isTerminal,
   itemCount,
   itemDetail,
+  laneHardware,
   ledPanel,
   markDots,
   normalizePlatform,
   pagePort,
+  parseFrameList,
   parseHash,
   parseTime,
   peerStatus,
@@ -66,8 +70,12 @@ import {
   receiveLabel,
   relativeTime,
   relaunchProgress,
+  renderFinal,
+  renderStateLabel,
+  renderTimeLeft,
   reopenHint,
   revealLabel,
+  sceneFrames,
   sha256Lines,
   shareGuide,
   singleURL,
@@ -102,7 +110,7 @@ const WARNINGS_KEY = 'chimeralink.dismissedWarnings';
 // browser drops them silently: requests and texts arrive as transfer/attention.
 const EVENT_NAMES = UI_EVENTS;
 const RECEIVE_MODES = ['everyone', 'trusted', 'off'];
-const VIEWS = ['devices', 'activity', 'settings'];
+const VIEWS = ['devices', 'activity', 'render', 'settings'];
 const ACTIVITY_LIMIT = 30;
 // How long the device list searches before it shows the "Don't see your other computer?" help.
 const HELP_DELAY_MS = 6000;
@@ -156,6 +164,7 @@ const state = {
   settings: null,
   peers: [],
   transfers: new Map(),
+  renders: new Map(), // render jobs this computer started, by id
   staged: null,
   share: null,
   env: null,
@@ -203,6 +212,8 @@ const ui = {
   // of the core that was asked, reconnected: a "hello" came after the stream dropped}.
   welcome: { dismissed: false, busy: false, relaunching: false, relaunch: null },
   launch: { enabled: false, supported: true, loaded: false, failed: false }, // the macOS shell's login item
+  // The Render view's new render: the file, its scene, the computers and the choices.
+  render: { file: '', scene: null, inspecting: false, framesTouched: false, outDir: '', pcs: null, pcsAt: 0, loadingPcs: false, picked: null, starting: false },
 };
 
 /** AbortControllers of browser uploads running in this window, by transfer id. */
@@ -1121,9 +1132,10 @@ const HANDLERS = {
   env(view) {
     if (!isObj(view)) return;
     state.env = view;
-    invalidate('header', 'banners', 'stage', 'settings', 'welcome');
+    invalidate('header', 'banners', 'stage', 'settings', 'welcome', 'rendertab');
   },
   attention: handleAttention,
+  render: upsertRender,
 };
 
 function dispatch(name, raw) {
@@ -1183,6 +1195,10 @@ function applyHello(s) {
     if (validTransfer(t)) state.transfers.set(t.id, t);
   }
   state.staged = normalizeStaged(s.staged);
+  state.renders = new Map();
+  for (const v of Array.isArray(s.renders) ? s.renders : []) {
+    if (isObj(v) && isStr(v.id)) state.renders.set(v.id, v);
+  }
   state.share = isObj(s.share) ? s.share : null;
   state.env = isObj(s.env) ? s.env : null;
   state.hydrated = true;
@@ -1266,6 +1282,7 @@ function clearFinishedLocal() {
 }
 
 function applySettings(s) {
+  invalidate('rendertab', 'render');
   if (!isObj(s)) return;
   state.settings = s;
   invalidate('header', 'stage', 'settings');
@@ -1322,6 +1339,8 @@ const RENDERERS = {
   title: renderTitle,
   settings: renderSettings,
   share: renderShare,
+  rendertab: renderRenderTab,
+  render: renderRenderView,
 };
 
 const dirty = new Set();
@@ -1378,7 +1397,12 @@ function showView(view) {
   if (view === 'settings') {
     renderSettings();
     loadLaunchAtLogin();
+    loadRenderSettings();
     if (!state.diag) loadDiagnostics();
+  }
+  if (view === 'render') {
+    renderRenderView();
+    loadRenderCandidates();
   }
 }
 
@@ -2591,6 +2615,532 @@ async function openLink(url) {
     if (!bridge) throw err;
     await callBridge('openExternal', { url });
   }
+}
+
+// ---- render: Blender files on your computers (docs/SPEC.md §9.9)
+
+/** Whether the Render mode button shows. */
+function renderAvailable() {
+  return Boolean(state.env?.blender) || state.renders.size > 0 || Boolean(state.settings?.render_enabled);
+}
+
+/** Shows or hides the Render mode button (and the Rendering settings panel). */
+function renderRenderTab() {
+  const on = renderAvailable();
+  $('#mode-render').hidden = !on;
+  $('#set-render').hidden = !on;
+  if (!on && ui.view === 'render') showView('devices');
+}
+
+/** Applies a "render" event: a job this computer started. */
+function upsertRender(v) {
+  if (!isObj(v) || !isStr(v.id)) return;
+  const held = state.renders.get(v.id);
+  if (held && isStaleSnapshot(held, v)) return;
+  state.renders.set(v.id, v);
+  invalidate('render', 'rendertab');
+}
+
+/** The renders newest first. */
+function sortedRenders() {
+  return [...state.renders.values()].sort((a, b) => (parseTime(b.started_at) || 0) - (parseTime(a.started_at) || 0));
+}
+
+function fileBase(path) {
+  const name = str(path).split(/[\\/]/).pop() ?? '';
+  return name.replace(/\.blend$/i, '');
+}
+
+/** Where the frames go: the folder chosen, or "<download dir>/<name> frames". */
+function renderOutText() {
+  if (ui.render.outDir) return ui.render.outDir;
+  const dir = str(state.settings?.download_dir);
+  if (!ui.render.file) return dir ? `${dir}/<file name> frames` : '—';
+  return dir ? `${dir}/${fileBase(ui.render.file)} frames` : '—';
+}
+
+/** Loads the computers a render can use (at most once a minute unless forced). */
+async function loadRenderCandidates(force = false) {
+  const r = ui.render;
+  if (r.loadingPcs || (!force && r.pcsAt && Date.now() - r.pcsAt < 60000)) return;
+  r.loadingPcs = true;
+  invalidate('render');
+  try {
+    const list = await post('/api/local/render/candidates');
+    r.pcs = Array.isArray(list) ? list.filter((c) => isObj(c) && isStr(c.id)) : [];
+    r.pcsAt = Date.now();
+    if (!r.picked) {
+      // At first every computer that can render is ticked.
+      r.picked = new Set(r.pcs.filter((c) => c.enabled).map((c) => c.id));
+    }
+  } catch (err) {
+    toastError(err, 'Couldn’t list the computers.');
+  } finally {
+    r.loadingPcs = false;
+    invalidate('render');
+  }
+}
+
+/** Chooses the .blend file: the app's picker, the core's, or a typed path. */
+async function chooseRenderFile() {
+  if (ui.picking || inactive()) return;
+  ui.picking = true;
+  try {
+    let paths = null;
+    if (bridge) {
+      try {
+        paths = pathsOf(await callBridge('pickFiles'));
+      } catch (err) {
+        console.warn('ChimeraLink: the app picker failed', err);
+      }
+    }
+    if (paths === null && state.env?.native_pick !== false) {
+      try {
+        paths = pathsOf(await post('/api/local/pick', { mode: 'render-file' }));
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 501)) {
+          toastError(err);
+          return;
+        }
+      }
+    }
+    if (paths === null) {
+      // No picker here: type the path.
+      $('#rn-path-form').hidden = false;
+      $('#rn-path-input').focus();
+      return;
+    }
+    if (paths.length) await setRenderFile(paths[0]);
+  } finally {
+    ui.picking = false;
+  }
+}
+
+/** Uses path as the file to render and reads its scene. */
+async function setRenderFile(path) {
+  const r = ui.render;
+  if (!/\.blend$/i.test(path)) {
+    setRenderError('Choose a Blender file (its name ends in .blend).');
+    return;
+  }
+  r.file = path;
+  r.scene = null;
+  r.inspecting = true;
+  setRenderError('');
+  invalidate('render');
+  try {
+    const scene = await post('/api/local/render/inspect', { path });
+    if (r.file !== path) return; // another file was chosen meanwhile
+    r.scene = isObj(scene) ? scene : null;
+    if (r.scene && !r.framesTouched) $('#rn-frames').value = sceneFrames(r.scene);
+  } catch (err) {
+    if (r.file !== path) return;
+    // Without Blender here the file can still go as it is, with the frames typed in.
+    setRenderError(err instanceof ApiError ? err.message : 'Couldn’t read the file.');
+  } finally {
+    if (r.file === path) r.inspecting = false;
+    invalidate('render');
+  }
+}
+
+function setRenderError(text) {
+  const el = $('#rn-error');
+  setText(el, text);
+  el.hidden = !text;
+}
+
+/** "Change…" of the output folder. */
+async function chooseRenderOut() {
+  if (ui.picking || inactive()) return;
+  ui.picking = true;
+  try {
+    let paths = null;
+    if (bridge) {
+      try {
+        paths = pathsOf(await callBridge('pickFolder'));
+      } catch (err) {
+        console.warn('ChimeraLink: the app picker failed', err);
+      }
+    }
+    if (paths === null) {
+      try {
+        paths = pathsOf(await post('/api/local/pick', { mode: 'render-folder' }));
+      } catch (err) {
+        toastError(err, err instanceof ApiError && err.status === 501 ? 'This computer has no folder picker. The frames go to your download folder.' : undefined);
+        return;
+      }
+    }
+    if (paths.length) {
+      ui.render.outDir = paths[0];
+      invalidate('render');
+    }
+  } finally {
+    ui.picking = false;
+  }
+}
+
+/** Starts the render with the choices of the panel. */
+async function startRender() {
+  const r = ui.render;
+  if (r.starting || inactive() || !r.file) return;
+  const frames = $('#rn-frames').value.trim();
+  if (frames && !parseFrameList(frames)) {
+    setRenderError('The frames aren’t a frame list like 1-250, 1-250x2 or 1,5,10-20.');
+    return;
+  }
+  const chosen = (r.pcs ?? []).filter((c) => c.enabled && r.picked?.has(c.id));
+  if (!chosen.length) {
+    setRenderError('Tick at least one computer to render on.');
+    return;
+  }
+  const body = {
+    path: r.file,
+    peer_ids: chosen.filter((c) => !c.self).map((c) => c.id),
+    here: chosen.some((c) => c.self),
+    frames,
+    format: $('#rn-format').value,
+  };
+  if (r.outDir) body.out_dir = r.outDir;
+  r.starting = true;
+  setRenderError('');
+  invalidate('render');
+  try {
+    await post('/api/local/render', body);
+    toast(`Rendering ${fileBase(r.file)}.blend`, 'success');
+  } catch (err) {
+    setRenderError(err instanceof ApiError ? err.message : 'The render couldn’t start.');
+  } finally {
+    r.starting = false;
+    invalidate('render');
+  }
+}
+
+/** Draws the Render view: the new render panel and the renders. */
+function renderRenderView() {
+  if (ui.view !== 'render') return;
+  const r = ui.render;
+  setText($('#rn-file'), r.file || 'No file chosen');
+  $('#rn-file').title = r.file || '';
+  $('#rn-drop-hint').hidden = !bridge;
+  const sceneEl = $('#rn-scene');
+  const scene = r.scene;
+  if (r.inspecting) {
+    setText(sceneEl, 'Reading the file with Blender…');
+    sceneEl.hidden = false;
+  } else if (scene) {
+    const bits = [];
+    if (isStr(scene.scene)) bits.push(`Scene “${cleanLabel(scene.scene)}”`);
+    if (isStr(scene.engine)) bits.push(engineLabel(scene.engine));
+    if (scene.resolution_x > 0 && scene.resolution_y > 0) bits.push(`${scene.resolution_x}×${scene.resolution_y}`);
+    if (scene.fps > 0) bits.push(`${Math.round(scene.fps * 100) / 100} fps`);
+    bits.push(`frames ${sceneFrames(scene)}`);
+    if (isStr(scene.format)) bits.push(scene.media_type === 'VIDEO' ? 'a video (sent back as PNG frames)' : scene.format);
+    if (isStr(scene.version)) bits.push(`saved by Blender ${scene.version}`);
+    setText(sceneEl, bits.join(' · '));
+    sceneEl.hidden = false;
+  } else {
+    sceneEl.hidden = true;
+  }
+  const unpacked = Array.isArray(scene?.unpacked) ? scene.unpacked.filter(isStr) : [];
+  $('#rn-unpacked').hidden = !unpacked.length;
+  if (listChanged('rn-unpacked', unpacked)) {
+    const items = unpacked.slice(0, 5).map((p) => h('li', { class: 'mono', dir: 'auto' }, p));
+    if (unpacked.length > 5) items.push(h('li', null, `and ${unpacked.length - 5} more`));
+    $('#rn-unpacked-list').replaceChildren(...items);
+  }
+  const out = renderOutText();
+  setText($('#rn-out'), out);
+  $('#rn-out').title = out;
+  $('#rn-out-reset').hidden = !r.outDir;
+  renderPcs();
+  const ready = Boolean(r.file) && !r.inspecting && !r.starting && (r.pcs ?? []).some((c) => c.enabled && r.picked?.has(c.id));
+  $('#rn-start').disabled = !ready;
+  setText($('#rn-start'), r.starting ? 'Starting…' : 'Render');
+  $('#rn-refresh').disabled = r.loadingPcs;
+  renderJobs();
+}
+
+function engineLabel(engine) {
+  return pick({ CYCLES: 'Cycles', BLENDER_EEVEE: 'EEVEE', BLENDER_EEVEE_NEXT: 'EEVEE', BLENDER_WORKBENCH: 'Workbench' }, engine) ?? cleanLabel(engine);
+}
+
+/** The computers of the new render panel. */
+function renderPcs() {
+  const r = ui.render;
+  const list = $('#rn-pcs');
+  const note = $('#rn-pcs-note');
+  if (!r.pcs) {
+    list.replaceChildren();
+    setText(note, r.loadingPcs ? 'Looking for computers that can render…' : '');
+    note.hidden = !r.loadingPcs;
+    return;
+  }
+  const others = r.pcs.filter((c) => !c.self);
+  setText(note, others.length ? '' : 'Trusted computers that are online show here too. Trust a computer in its menu under Devices.');
+  note.hidden = Boolean(others.length);
+  const key = r.pcs.map((c) => [c.id, c.enabled, c.reason, c.busy, r.picked?.has(c.id), c.blenders?.[0]?.version, (c.devices ?? []).join()]);
+  if (!listChanged('rn-pcs', key)) return;
+  list.replaceChildren(
+    ...r.pcs.map((c) => {
+      const box = h('input', { type: 'checkbox', 'aria-label': `Render on ${cleanLabel(str(c.name))}` });
+      box.checked = Boolean(c.enabled && r.picked?.has(c.id));
+      box.disabled = !c.enabled;
+      box.addEventListener('change', () => {
+        if (!r.picked) r.picked = new Set();
+        if (box.checked) r.picked.add(c.id);
+        else r.picked.delete(c.id);
+        invalidate('render');
+      });
+      const hw = [];
+      if (Array.isArray(c.blenders) && isObj(c.blenders[0]) && isStr(c.blenders[0].version)) hw.push(`Blender ${c.blenders[0].version}`);
+      if (Array.isArray(c.devices) && c.devices.length) hw.push(c.devices.filter(isStr).join(', '));
+      else if (c.enabled) hw.push('CPU');
+      if (c.busy) hw.push('busy now');
+      const sub = c.enabled ? hw.join(' · ') : str(c.reason) || 'Can’t render.';
+      const name = cleanLabel(str(c.name)) || 'Unnamed device';
+      const li = h(
+        'li',
+        { class: c.enabled ? 'rn-pc' : 'rn-pc off', dataset: { id: c.id } },
+        box,
+        led(c.enabled ? 'connected' : 'disconnected', c.enabled ? 'ice' : 'lead'),
+        h('span', { class: 'item-main' }, h('span', { class: 'item-title' }, h('bdi', null, name), c.self ? ' (this computer)' : ''), h('span', { class: 'item-sub' }, sub))
+      );
+      li.addEventListener('click', (e) => {
+        if (e.target !== box && !box.disabled) box.click();
+      });
+      return li;
+    })
+  );
+}
+
+/** The renders this computer started. */
+function renderJobs() {
+  const jobs = sortedRenders();
+  const list = $('#rj-list');
+  list.hidden = !jobs.length;
+  $('#rj-empty').hidden = jobs.length > 0;
+  const existing = new Map($$('li.rj', list).map((li) => [li.dataset.id, li]));
+  const rows = jobs.map((job) => {
+    const li = existing.get(job.id) ?? createJobRow(job.id);
+    updateJobRow(li, job);
+    return li;
+  });
+  // Keep the order without rebuilding rows (focus stays on their buttons).
+  rows.forEach((row, i) => {
+    if (list.children[i] !== row) list.insertBefore(row, list.children[i] ?? null);
+  });
+  for (const [id, li] of existing) if (!state.renders.has(id)) li.remove();
+}
+
+function createJobRow(id) {
+  const li = h(
+    'li',
+    { class: 'rj', dataset: { id } },
+    h(
+      'div',
+      { class: 'rj-head' },
+      led('loading'),
+      h('div', { class: 'rj-title' }, h('span', { class: 'act-title' }), h('span', { class: 'act-sub' })),
+      h(
+        'div',
+        { class: 'rj-side' },
+        h('span', { class: 'rj-state' }),
+        h('button', { class: 'btn small rj-cancel', type: 'button', onclick: () => cancelRender(id) }, 'Cancel'),
+        h('button', { class: 'btn small quiet rj-show', type: 'button', onclick: () => revealRender(id) }, revealLabel(normalizePlatform(state.self?.platform ?? state.env?.os)))
+      )
+    ),
+    h('div', { class: 'act-progress' }, h('div', { class: 'pull-bar' }, h('span')), h('span', { class: 'act-stats' })),
+    h('ul', { class: 'rj-lanes' }),
+    h('div', { class: 'rj-grid', role: 'img' }),
+    h('p', { class: 'rj-reason', hidden: true }),
+    h('ul', { class: 'rj-notes' })
+  );
+  return li;
+}
+
+function updateJobRow(li, job) {
+  const final = renderFinal(job.state);
+  const tone = job.state === 'failed' ? 'danger' : final ? '' : 'active';
+  const ledState = job.state === 'done' ? 'ok' : job.state === 'failed' ? 'error' : job.state === 'cancelled' ? 'disconnected' : job.state === 'rendering' ? 'busy' : 'loading';
+  setLed(li.querySelector('.chi-led'), ledState, job.state === 'cancelled' ? 'lead' : '');
+  setText(li.querySelector('.act-title'), cleanLabel(str(job.file)) || 'A render');
+  const sub = [];
+  if (isStr(job.frames)) sub.push(`frames ${job.frames}`);
+  if (isStr(job.engine)) sub.push(engineLabel(job.engine));
+  const started = parseTime(job.started_at);
+  if (started) sub.push(`started ${relativeTime(job.started_at)}`);
+  setText(li.querySelector('.act-sub'), sub.join(' · '));
+  const stateEl = li.querySelector('.rj-state');
+  stateEl.dataset.tone = tone;
+  let label = renderStateLabel(job.state);
+  if (job.state === 'rendering' || job.state === 'done') label += ` · ${job.frames_saved ?? 0} of ${job.frames_total ?? 0}`;
+  setText(stateEl, label);
+  li.querySelector('.rj-cancel').hidden = final;
+  li.querySelector('.rj-show').hidden = !isStr(job.out_dir);
+
+  const total = Number(job.frames_total) || 0;
+  const saved = Number(job.frames_saved) || 0;
+  li.querySelector('.pull-bar > span').style.setProperty('--p', String(total ? Math.min(1, saved / total) : 0));
+  const stats = [];
+  if (total) stats.push(`${saved} of ${total} frames saved`);
+  const left = renderTimeLeft(job);
+  if (left > 0) stats.push(formatETA(left));
+  if (job.state === 'sending') {
+    const sent = (job.lanes ?? []).filter((l) => !l.here).reduce((n, l) => n + (Number(l.bytes_sent) || 0), 0);
+    const remote = (job.lanes ?? []).filter((l) => !l.here).length;
+    if (remote && job.bytes_total) stats.push(`sending ${Math.min(100, Math.round((sent * 100) / (job.bytes_total * remote)))}% of ${formatBytes(job.bytes_total)}`);
+  }
+  if (isStr(job.out_dir) && final) stats.push(`in ${shortPath(job.out_dir)}`);
+  setText(li.querySelector('.act-stats'), stats.join(' · '));
+  li.querySelector('.act-progress').hidden = !total;
+
+  const lanes = Array.isArray(job.lanes) ? job.lanes.filter(isObj) : [];
+  const laneList = li.querySelector('.rj-lanes');
+  if (listChanged(`rj-lanes-${job.id}`, lanes.map((l) => [l.id, l.state, l.reason, l.blender, l.device, l.frames_saved, l.current_frame, Math.round((l.frame_progress ?? 0) * 20)]))) {
+    laneList.replaceChildren(
+      ...lanes.map((l, i) => {
+        const bits = [];
+        const hw = laneHardware(l);
+        // A lane that a cancel stopped didn't fail: it shows its frames.
+        const failed = l.state === 'failed' && (str(l.reason) !== '' || job.state !== 'cancelled');
+        if (failed) {
+          bits.push(str(l.reason) || 'Stopped.');
+        } else {
+          if (hw) bits.push(hw);
+          bits.push(countLabel(Number(l.frames_saved) || 0, 'frame', 'frames'));
+          if (l.state === 'rendering' && Number.isInteger(l.current_frame)) {
+            bits.push(`rendering frame ${l.current_frame}${l.frame_progress > 0 ? ` (${Math.round(l.frame_progress * 100)}%)` : ''}`);
+          } else if (l.state === 'sending') bits.push('getting the file');
+          else if (l.state === 'starting') bits.push('starting');
+          else if (l.state === 'idle' && !final) bits.push('waiting for frames');
+        }
+        const swatch = h('span', { class: 'rj-swatch' });
+        swatch.style.setProperty('--lane-c', LANE_COLOURS[i % LANE_COLOURS.length]);
+        return h(
+          'li',
+          { class: 'rj-lane', dataset: { state: failed || l.state !== 'failed' ? str(l.state) : 'stopped' } },
+          swatch,
+          h('span', { class: 'rj-lane-name' }, h('bdi', null, cleanLabel(str(l.name)) || 'A computer'), l.here ? ' (this computer)' : ''),
+          h('span', { class: 'rj-lane-sub' }, bits.join(' · '))
+        );
+      })
+    );
+  }
+  drawFrameGrid(li.querySelector('.rj-grid'), job);
+  const reason = li.querySelector('.rj-reason');
+  setText(reason, job.state === 'failed' ? str(job.reason) || 'The render stopped.' : '');
+  reason.hidden = job.state !== 'failed';
+  const notes = Array.isArray(job.notes) ? job.notes.filter(isStr) : [];
+  if (listChanged(`rj-notes-${job.id}`, notes)) li.querySelector('.rj-notes').replaceChildren(...notes.map((n) => h('li', null, n)));
+}
+
+/** The frame grid of a job: LED dots lit in the colour of the computer that rendered them. */
+function drawFrameGrid(grid, job) {
+  const dots = frameGrid(job);
+  grid.hidden = !dots.length;
+  if (grid.childElementCount !== dots.length) {
+    grid.replaceChildren(...dots.map(() => h('span', { class: 'rj-dot' })));
+  }
+  dots.forEach((d, i) => {
+    const el = grid.children[i];
+    const cls = `rj-dot${d.state === 'waiting' ? '' : ` ${d.state}`}`;
+    if (el.className !== cls) el.className = cls;
+    const colour = d.state === 'saved' ? LANE_COLOURS[Math.max(0, d.lane) % LANE_COLOURS.length] : '';
+    if (el.style.getPropertyValue('--lane-c') !== colour) el.style.setProperty('--lane-c', colour);
+  });
+  grid.setAttribute('aria-label', `${job.frames_saved ?? 0} of ${job.frames_total ?? 0} frames saved`);
+}
+
+async function cancelRender(id) {
+  try {
+    await post(`/api/local/render/${enc(id)}/cancel`);
+  } catch (err) {
+    toastError(err);
+  }
+}
+
+async function revealRender(id) {
+  try {
+    await post(`/api/local/render/${enc(id)}/reveal`);
+  } catch (err) {
+    toastError(err);
+  }
+}
+
+/** Saves the Blender add-on in the download folder and shows it there. */
+async function getBlenderAddon() {
+  const btn = $('#rn-addon');
+  const note = $('#rn-addon-note');
+  btn.disabled = true;
+  try {
+    const res = await post('/api/local/render/addon', {});
+    const path = str(res?.path);
+    const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+    const where = cut > 0 ? ` in ${path.slice(0, cut)}` : '';
+    setText(note, `Saved ${path.slice(cut + 1) || 'the add-on'}${where}. To install it, drag it onto Blender’s window (or in Blender: Edit › Preferences › Get Extensions › Install from Disk).`);
+    note.hidden = false;
+  } catch (err) {
+    toastError(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/** The Rendering panel of Settings: which Blender this computer has. */
+async function loadRenderSettings() {
+  if (!renderAvailable()) return;
+  try {
+    const c = await post('/api/local/render/check', {});
+    const el = $('#set-render-blender');
+    const versions = Array.isArray(c?.blenders) ? c.blenders.filter(isObj).map((b) => str(b.version)).filter(Boolean) : [];
+    if (!versions.length) {
+      setText(el, 'Blender isn’t installed on this computer.');
+      return;
+    }
+    const gpu = Array.isArray(c.devices) && c.devices.length ? c.devices.filter(isStr).join(', ') : 'the CPU';
+    setText(el, `Blender ${versions.join(', ')} · renders with ${gpu}`);
+  } catch {
+    // The panel keeps its last text.
+  }
+}
+
+/** A .blend dropped on the window while the Render view shows (the macOS app gives paths). */
+async function dropForRender(e) {
+  if (!bridge) {
+    toast('Choose the .blend file with “Choose file…”: the browser doesn’t tell ChimeraLink where a dropped file is.');
+    return;
+  }
+  try {
+    const paths = pathsOf(await callBridge('takeDroppedPaths'));
+    const blend = paths.find((p) => /\.blend$/i.test(p));
+    if (blend) await setRenderFile(blend);
+    else toast('Drop a Blender file (its name ends in .blend).');
+  } catch (err) {
+    console.warn('ChimeraLink: takeDroppedPaths failed', err);
+  }
+}
+
+function wireRender() {
+  $('#rn-choose').addEventListener('click', chooseRenderFile);
+  $('#rn-path-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const path = $('#rn-path-input').value.trim();
+    if (path) {
+      $('#rn-path-form').hidden = true;
+      setRenderFile(path);
+    }
+  });
+  $('#rn-frames').addEventListener('input', () => {
+    ui.render.framesTouched = $('#rn-frames').value.trim() !== '';
+  });
+  $('#rn-out-change').addEventListener('click', chooseRenderOut);
+  $('#rn-out-reset').addEventListener('click', () => {
+    ui.render.outDir = '';
+    invalidate('render');
+  });
+  $('#rn-refresh').addEventListener('click', () => loadRenderCandidates(true));
+  $('#rn-start').addEventListener('click', startRender);
+  $('#rn-addon').addEventListener('click', getBlenderAddon);
 }
 
 // ---- dialogs plumbing
@@ -3877,13 +4427,17 @@ function onDragOver(e) {
     return;
   }
   dt.dropEffect = 'copy';
-  if (files && ui.view !== 'devices') showView('devices'); // the devices are the drop targets
+  // The devices are the drop targets, except on the Render view, where a .blend file
+  // dropped becomes the file to render.
+  const rendering = files && ui.view === 'render';
+  if (files && !rendering && ui.view !== 'devices') showView('devices');
   setDropHover(peer ? peer.id : null);
   if (files) {
     document.body.classList.add('dragging');
     $('#drop-overlay').hidden = false;
     let label = 'Drop to choose a device';
-    if (peer && peer.receive !== 'off') label = `Send to ${nameOf(peer, 'this device')}`;
+    if (rendering) label = 'Drop a .blend file to render it';
+    else if (peer && peer.receive !== 'off') label = `Send to ${nameOf(peer, 'this device')}`;
     setText($('#drop-label-text'), label);
   }
   clearTimeout(dragTimer);
@@ -3935,6 +4489,10 @@ async function onDrop(e) {
   endDrag();
   const dt = e.dataTransfer;
   if (!dt || !canAcceptDrops()) return;
+  if (ui.view === 'render') {
+    await dropForRender(e);
+    return;
+  }
   const captured = captureDrop(dt);
   const peer = findPeer(peerId);
   if (!captured.hasFiles) {
@@ -4357,6 +4915,7 @@ function boot() {
   wireSendText();
   wireWelcome();
   wireSettings();
+  wireRender();
   wireDragAndDrop();
   window.chimeralinkUI = Object.freeze({ openSettings, pickAndStage });
   setInterval(tick, 30000);

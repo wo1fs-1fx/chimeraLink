@@ -289,7 +289,7 @@ export function relaunchProgress(relaunch, env, connected) {
 // ---------------------------------------------------------------------------
 
 /** SSE events the web UI subscribes to and applies (docs/SPEC.md §4.3). */
-export const UI_EVENTS = Object.freeze(['hello', 'peers', 'transfer', 'transfers_cleared', 'settings', 'staged', 'self', 'share', 'env', 'attention']);
+export const UI_EVENTS = Object.freeze(['hello', 'peers', 'transfer', 'transfers_cleared', 'settings', 'staged', 'self', 'share', 'env', 'attention', 'render']);
 
 /**
  * SSE events meant for desktop companions (docs/SPEC.md §8.2). The web UI never
@@ -1202,4 +1202,130 @@ export function summarizeRoots(roots) {
     const t = totals(root);
     return { name: root.name, size: t.size, dir: root.dir, files: t.files };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Rendering Blender files (docs/SPEC.md §9.9)
+// ---------------------------------------------------------------------------
+
+/** The most frames of a render job (protocol.MaxRenderFrames). */
+export const MAX_RENDER_FRAMES = 100000;
+/** The most dots of a render's frame grid: more frames share a dot. */
+export const MAX_GRID_DOTS = 480;
+/** The colours of a render's lanes, in order (Chimera's ice and silver first). */
+export const LANE_COLOURS = Object.freeze(['#93d4ee', '#dadde0', '#8fe0b0', '#c3b3f5', '#f2c6a0']);
+
+/**
+ * Reads a frame list as the core writes it and the user types it: "1-240", "1-240x2",
+ * "5,7,9-12". Returns [{start, end, step}] or null when it isn't a valid list (frames
+ * 0 to 1048574, ranges that don't end before they start).
+ */
+export function parseFrameList(spec) {
+  if (typeof spec !== 'string' || !spec.trim()) return null;
+  const out = [];
+  for (const raw of spec.split(',')) {
+    const m = /^\s*(\d{1,7})(?:\s*-\s*(\d{1,7})(?:\s*[xX]\s*(\d{1,7}))?)?\s*$/.exec(raw);
+    if (!m) return null;
+    const start = Number(m[1]);
+    const end = m[2] === undefined ? start : Number(m[2]);
+    const step = m[3] === undefined ? 1 : Number(m[3]);
+    if (end < start || step < 1 || end > 1048574) return null;
+    out.push({ start, end, step });
+  }
+  return out;
+}
+
+/** The frames of ranges, sorted, each once (at most limit of them). */
+export function expandFrames(ranges, limit = MAX_RENDER_FRAMES) {
+  const seen = new Set();
+  for (const r of ranges ?? []) {
+    for (let f = r.start; f <= r.end && seen.size < limit; f += r.step || 1) seen.add(f);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+/** How many frames a frame list names (0 when it isn't one). */
+export function countFrames(spec) {
+  const ranges = parseFrameList(spec);
+  return ranges ? expandFrames(ranges).length : 0;
+}
+
+/** A scene's frames as a frame list: "1-250", "1-250x2" with a step, "7" for one frame. */
+export function sceneFrames(scene) {
+  const start = Math.max(0, Number(scene?.frame_start) || 0);
+  const end = Math.max(start, Number(scene?.frame_end) || start);
+  const step = Math.max(1, Number(scene?.frame_step) || 1);
+  if (start === end) return String(start);
+  return step > 1 ? `${start}-${end}x${step}` : `${start}-${end}`;
+}
+
+const RENDER_STATES = {
+  preparing: 'Preparing',
+  sending: 'Sending the file',
+  rendering: 'Rendering',
+  done: 'Done',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+};
+
+/** What a render job's state is called. */
+export function renderStateLabel(state) {
+  return pick(RENDER_STATES, state) ?? 'Rendering';
+}
+
+/** Whether a render job has ended. */
+export function renderFinal(state) {
+  return state === 'done' || state === 'failed' || state === 'cancelled';
+}
+
+/** A lane's Blender and GPU: "Blender 5.2.5 · NVIDIA … with OptiX" ("" when unknown). */
+export function laneHardware(lane) {
+  const parts = [];
+  if (typeof lane?.blender === 'string' && lane.blender) parts.push(`Blender ${lane.blender}`);
+  if (typeof lane?.device === 'string' && lane.device) parts.push(lane.device);
+  return parts.join(' · ');
+}
+
+/**
+ * The frame grid of a render job: one entry per dot, in frame order. A dot stands for
+ * one frame, or for several when there are more than maxDots: {state: "saved" | "given"
+ * | "waiting", lane: the index of the lane that saved its (last) frame, else -1}.
+ */
+export function frameGrid(job, maxDots = MAX_GRID_DOTS) {
+  const frames = expandFrames(parseFrameList(job?.frames) ?? []);
+  if (!frames.length) return [];
+  const owner = new Map();
+  const given = new Set();
+  (Array.isArray(job.lanes) ? job.lanes : []).forEach((lane, i) => {
+    for (const f of expandFrames(parseFrameList(lane?.saved) ?? [])) owner.set(f, i);
+    for (const f of expandFrames(parseFrameList(lane?.chunk) ?? [])) given.add(f);
+  });
+  const per = Math.ceil(frames.length / Math.max(1, maxDots));
+  const dots = [];
+  for (let i = 0; i < frames.length; i += per) {
+    const group = frames.slice(i, i + per);
+    const saved = group.filter((f) => owner.has(f));
+    if (saved.length === group.length) {
+      dots.push({ state: 'saved', lane: owner.get(group[group.length - 1]) });
+    } else if (group.some((f) => given.has(f) || owner.has(f))) {
+      dots.push({ state: 'given', lane: -1 });
+    } else {
+      dots.push({ state: 'waiting', lane: -1 });
+    }
+  }
+  return dots;
+}
+
+/**
+ * A rough time left of a running render, in seconds, from the pace of the frames saved
+ * so far (0 when it can't tell yet: fewer than 2 frames, or not rendering).
+ */
+export function renderTimeLeft(job, now = Date.now()) {
+  const saved = Number(job?.frames_saved) || 0;
+  const total = Number(job?.frames_total) || 0;
+  const started = parseTime(job?.started_at);
+  if (job?.state !== 'rendering' || saved < 2 || total <= saved || !started) return 0;
+  const elapsed = (now - started) / 1000;
+  if (elapsed <= 0) return 0;
+  return Math.round(((total - saved) * elapsed) / saved);
 }

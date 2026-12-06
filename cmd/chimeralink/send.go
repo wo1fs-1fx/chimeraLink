@@ -37,6 +37,10 @@ type backend interface {
 	Send(ctx context.Context, req app.SendRequest) (string, error)
 	Cancel(ctx context.Context, id string) error
 	Events(ctx context.Context, fn func(name string, data []byte) error) error
+	Render(ctx context.Context, req app.RenderRequest) (string, error)
+	RenderCancel(ctx context.Context, id string) error
+	RenderCheck(ctx context.Context, peerID string) (app.RenderCheck, error)
+	RenderCandidates(ctx context.Context) ([]app.RenderCheck, error)
 	Close()
 }
 
@@ -56,6 +60,16 @@ func (l localBackend) Send(_ context.Context, req app.SendRequest) (string, erro
 func (l localBackend) Cancel(_ context.Context, id string) error { return l.a.Cancel(id) }
 func (l localBackend) Events(ctx context.Context, fn func(string, []byte) error) error {
 	return l.a.Events(ctx, fn)
+}
+func (l localBackend) Render(_ context.Context, req app.RenderRequest) (string, error) {
+	return l.a.Render(req)
+}
+func (l localBackend) RenderCancel(_ context.Context, id string) error { return l.a.RenderCancel(id) }
+func (l localBackend) RenderCheck(ctx context.Context, peerID string) (app.RenderCheck, error) {
+	return l.a.RenderCheck(ctx, peerID)
+}
+func (l localBackend) RenderCandidates(ctx context.Context) ([]app.RenderCheck, error) {
+	return l.a.RenderCandidates(ctx)
 }
 func (l localBackend) Close() { _ = l.a.Close() }
 

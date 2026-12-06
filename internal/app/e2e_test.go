@@ -72,6 +72,7 @@ func twoApps(t *testing.T) (a, b *App) {
 			Stdout:       io.Discard,
 			Stderr:       io.Discard,
 			sys:          sys.funcs(),
+			renderDir:    filepath.Join(dir, "render"),
 		})
 		skipIfUnimplemented(t, err)
 		if err != nil {

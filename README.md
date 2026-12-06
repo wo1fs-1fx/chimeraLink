@@ -47,6 +47,7 @@ devices, AirDrop is still the best tool. The Windows code is untested: see
 - [Install on Linux](#install-on-linux)
 - [Using ChimeraLink](#using-chimeralink)
 - [Headless use over SSH](#headless-use-over-ssh)
+- [Rendering Blender files on your other computers](#rendering-blender-files-on-your-other-computers)
 - [Command-line reference](#command-line-reference)
 - [How it works](#how-it-works)
 - [Security model](#security-model)
@@ -71,6 +72,7 @@ from version 1.0.0 on. Each release has these files:
 | `chimeralink-linux-x64` | The Linux program for x86-64 (Intel and AMD) |
 | `chimeralink-linux-arm64` | The Linux program for ARM64, such as a Raspberry Pi with a 64-bit OS |
 | `install-linux.sh` | An optional install script for Linux |
+| `chimeralink-blender.zip` | The Blender add-on (see [From Blender](#from-blender)); from version 1.1.0 on |
 | `SHA256SUMS.txt` | The SHA-256 checksums of the files above |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md` | ChimeraLink's license (MIT) and the licenses of the third-party software in the builds |
 
@@ -565,8 +567,10 @@ without `--to` tells you to use `chimeralink send --to DEVICE PATH` instead.
 `chimeralink config` works whether or not ChimeraLink is running: with the service running
 it changes the setting live, otherwise it edits the settings file. The keys are
 `device_name`, `download_dir`, `receive_mode` (`everyone`, `trusted` or `off`),
-`auto_accept_trusted`, `copy_text_to_clipboard`, `open_window_on_request` and
-`notifications` (the last four `true` or `false`; `on`/`off` and `yes`/`no` work too).
+`auto_accept_trusted`, `copy_text_to_clipboard`, `open_window_on_request`,
+`notifications` and `render_enabled` (the last five `true` or `false`; `on`/`off` and
+`yes`/`no` work too), and `blender_path` (see
+[Rendering Blender files on your other computers](#rendering-blender-files-on-your-other-computers)).
 `download_dir` is a folder path (a relative path counts from the current folder; `~/Incoming`
 works too) and is created if needed.
 
@@ -585,6 +589,118 @@ the service and the login item, run `chimeralink uninstall`.
 `systemctl --user stop chimeralink` alone stops only the program: the next connection to its
 window port starts it again.
 
+## Rendering Blender files on your other computers
+
+*Experimental.* ChimeraLink can render the frames of a [Blender](https://www.blender.org)
+animation on your other computers, for example a Linux PC with a fast graphics card, and on
+this one at the same time, and bring the pictures back while it renders. Unlike a render
+farm such as Flamenco, it needs no shared drive and nothing to set up beyond ChimeraLink:
+it sends the file itself, over the same encrypted connection as transfers.
+
+**On each computer that renders for the others:**
+
+1. Install Blender. ChimeraLink finds it in the usual places: `/Applications` and
+   `~/Applications` on a Mac; on Linux `blender` on your `PATH`, `/usr/bin`, `/snap/bin`,
+   `~/.local/bin`, and Blender's own download unpacked in `/opt`, your home folder,
+   `~/Applications`, `~/.local/opt` or `~/Downloads` (a folder whose name starts with
+   `blender`). Elsewhere, tell it with `chimeralink config set blender_path /path/to/blender`.
+2. Turn rendering on: the *Rendering* switch in the window's Settings, or
+   `chimeralink config set render_enabled on`. It's off until you do.
+3. Trust the computer you'll render from (`chimeralink trust "Studio Mac"`).
+
+**On the computer with the .blend file**, trust those computers too. This computer can
+render along with them without turning anything on: the switch is only for renders that
+other computers ask for.
+
+### From the window
+
+The **Render** view shows once ChimeraLink finds Blender on this computer (or rendering is
+on). Choose the .blend file (on a Mac you can also drop it on the window), check the frames,
+the image format and the folder for the frames, tick the computers to use and click
+**Render**. Each computer in the list says which Blender and graphics card it renders with,
+or why it can't. A render shows every computer's part and a dot per frame, lit in the
+colour of the computer that rendered it.
+
+### From Blender
+
+The ChimeraLink add-on (Blender 4.2 or later) puts the same controls in Blender:
+
+1. In ChimeraLink's Render view, click **Get the Blender add-on**. It saves
+   `chimeralink-blender.zip` in your download folder (it's also with the release files).
+2. Drag the zip onto Blender's window, or in Blender choose *Edit › Preferences › Get
+   Extensions*, then *Install from Disk* in the menu at the top right.
+3. In *Properties › Output*, the **ChimeraLink** panel lists your computers. Tick the ones
+   to use, choose the scene's frames or only the current one, and click **Render on My
+   Computers** (also at the end of the *Render* menu).
+
+The add-on saves the file first when it has unsaved changes, and asks before rendering
+simulations that aren't baked. The panel follows the render, with *Cancel* and *Show
+Frames*; quitting Blender doesn't stop it, it goes on in ChimeraLink. ChimeraLink has to be
+running. The add-on works through the `chimeralink` command; if it can't find it, set the
+path in the add-on's preferences (on a Mac:
+`/Applications/ChimeraLink.app/Contents/MacOS/chimeralink-core`).
+
+### From the command line
+
+```sh
+chimeralink render --list                           # the computers a render can use
+chimeralink render --check --on "Linux PC"          # which Blender and GPU it renders with
+chimeralink render --on "Linux PC" ~/shots/orbit.blend
+chimeralink render --on "Linux PC" --on "Office iMac" --here ~/shots/orbit.blend
+chimeralink render --on "Linux PC" --frames 1-120 --format exr ~/shots/orbit.blend
+```
+
+```text
+Preparing orbit.blend with Blender 5.2.2...
+Sending orbit.blend (184.3 MB) to Linux PC...
+Rendering frames 1-240 on Studio Mac (this computer) and Linux PC
+  Studio Mac (this computer) renders with Blender 5.2.2, Apple M3 Max (GPU - 30 cores) with Metal
+  Linux PC renders with Blender 5.2.5, NVIDIA GeForce RTX 4080 with OptiX
+37 of 240 frames saved  (Studio Mac 15, Linux PC 22)
+```
+
+`--on` takes one computer and can be given again for more; `--here` lets this computer
+render too. Press Ctrl-C to stop the render on every computer; frames already saved stay.
+`--detach` starts the render and returns while it goes on in ChimeraLink: `--watch JOB`
+follows it again (Ctrl-C then only stops watching) and `--cancel JOB` stops it. `--json`
+prints every update as a line of JSON.
+
+The frames arrive in `<file name> frames` in your download folder (`--out DIR` picks
+another), named `orbit_0001.png`, `orbit_0002.png` and so on, while the render runs.
+
+- **Several computers.** The frames go out a few at a time: two at first, then about 90
+  seconds' worth at each computer's own pace, so a faster computer renders more of them. If
+  a computer stops, the others render its frames.
+- **Packing.** With Blender on this computer too, ChimeraLink first packs a copy of the
+  file (textures and linked libraries go into it; your file isn't changed), so the other
+  computers have everything. What can't be packed (simulation and Alembic caches, VDB
+  sequences, movie files) is listed in a note. Without Blender here, the file goes as it is
+  and you give the frames with `--frames`. `--no-pack` sends the file as it is.
+- **Simulations.** Each computer renders its frames from the file on its own, so bake
+  simulations (cloth, rigid bodies, particles, simulation nodes) into the file first, or
+  their frames won't match.
+- **Frames.** By default the scene's frame range (and step). `--frames` takes `1-240`,
+  `1-240x2` (every second frame) and lists like `1,5,10-20`. Only frames 0 and higher can be
+  rendered this way for now.
+- **Output.** The scene's image format, or `--format png|jpeg|exr|tiff`. A scene set to
+  render a video gives PNG frames instead.
+- **Same Blender.** Use the same Blender version on every computer where you can.
+  ChimeraLink picks each computer's Blender that matches the file's version and adds a note
+  when a computer's Blender is older than the file.
+- **On the other computers,** Blender runs in the background with its own default settings
+  (`--factory-startup`, no add-ons), with Python scripts in the file kept off, at a lower
+  priority, and on the GPU when Cycles finds one (OptiX, CUDA, HIP, oneAPI or Metal). A
+  notification says when another computer renders there, and the computer stays awake
+  meanwhile.
+- **Not yet:** bringing back the pictures of the compositor's File Output nodes, stereo 3D,
+  sending caches that can't be packed, and making a video of the frames.
+
+**Only turn rendering on for your own computers.** A device that may render on a computer
+can make that computer's Blender open any file Blender can read there (a texture or library
+given by its full path) and gets the rendered pictures back, and Blender isn't built to
+handle hostile files. ChimeraLink limits what the other device decides: it sends a file,
+frame numbers and an image format, and the helper builds Blender's command line itself.
+
 ## Command-line reference
 
 On Linux the command is `chimeralink` (in `~/.local/bin`). On a Mac, run `install-macos.sh`
@@ -599,6 +715,11 @@ once with `--cli` to get it; without that, use
 | `chimeralink send --to DEVICE --text TEXT` | Send text (`--text -` reads standard input); `--clipboard` sends the clipboard. |
 | `chimeralink send PATH...` | Without `--to`: add the items to the ChimeraLink window and pick the device there (in a desktop session; over SSH it explains how to use `--to`). |
 | `chimeralink devices [--wait 3s] [--json]` | List nearby devices. |
+| `chimeralink render --on DEVICE FILE.blend` | Render a Blender file's frames on other computers and get them back: `--on` again for more computers, `--here` for this one too (`--frames`, `--format`, `--out`, `--no-pack`; see [Rendering Blender files on your other computers](#rendering-blender-files-on-your-other-computers)). |
+| `chimeralink render --detach [--json] ...` | Start the render and return; it goes on in ChimeraLink. `--json` prints updates (or the job ID) as JSON. |
+| `chimeralink render --watch JOB` / `--cancel JOB` | Follow a render of the running ChimeraLink again / stop it (the start of its ID is enough). |
+| `chimeralink render --list [--json]` | The computers a render can use, with their Blender and GPU or why they can't. |
+| `chimeralink render --check [--on DEVICE]` | Show which Blender and GPU a computer renders with, and whether it renders for this one. |
 | `chimeralink accept ID [--trust]` | Accept a waiting transfer (the start of its ID is enough); `--trust` also trusts the sender. |
 | `chimeralink decline ID` | Decline a waiting transfer. |
 | `chimeralink trust DEVICE` / `untrust DEVICE` | Always accept from DEVICE (prints its fingerprint to compare) / ask again. |
@@ -740,6 +861,9 @@ disk space on *name*".
   text is ("28 characters – copied to the clipboard"), on a Mac and on Linux alike: received
   text is often a password, macOS keeps notifications in Notification Center, and on Linux
   every account on the computer can read a notification's text while it is shown.
+- **Rendering is opt-in.** A computer renders Blender files for other devices only after
+  you turn `render_enabled` on, and then only for trusted devices (see
+  [Rendering Blender files on your other computers](#rendering-blender-files-on-your-other-computers)).
 - **Received apps and scripts are checked on a Mac:** ChimeraLink marks what it receives as
   downloaded, so Gatekeeper asks before an app or script from another computer runs.
 - **No internet, no cloud, no account, no tracking.** Devices talk to each other directly on
@@ -848,6 +972,7 @@ What lands in `dist/`:
 |---|---|
 | `ChimeraLink.app`, `ChimeraLink-macOS.zip` | The Mac app for Apple silicon and Intel, plain and zipped. It carries both Linux builds for *Get ChimeraLink on another device*, and the license files. |
 | `chimeralink-linux-x64`, `chimeralink-linux-arm64` | Linux, x86-64 and ARM64 |
+| `chimeralink-blender.zip` | The Blender add-on (Blender 4.2 or later), the same zip the app saves |
 | `install-macos.sh`, `install-linux.sh` | Installers |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md` | ChimeraLink's license (MIT) and the licenses of the third-party software in the builds |
 | `SHA256SUMS.txt` | Checksums of the files above; check with `shasum -a 256 -c SHA256SUMS.txt` (Linux: `sha256sum -c SHA256SUMS.txt`), adding `--ignore-missing` where you copied only some of the files |
@@ -866,6 +991,7 @@ Developer shortcuts (`make help` lists them):
 | `make test` | `go test -race ./...` |
 | `make test-ui` / `make test-ui-e2e` | Web UI unit tests (Node), and end-to-end tests in headless Chrome against a fake core. The window also runs on its own demo data: add `#demo` to its address (`#demo-linux`, `#demo-empty` and `#demo-firstrun` show other states). |
 | `make test-mac` | Unit tests of the Mac menu bar app (nothing is shown on screen) |
+| `make test-blender BLENDER=/path/to/blender` | The tests that need a real Blender: the add-on installed in a Blender with an empty user folder, and a render through two cores (`make test` runs the add-on's plain-Python tests when `python3` is installed) |
 | `make vet` | `go vet` for every OS and CPU that must compile (macOS, Linux, Windows) |
 | `make run` | Run the core in the foreground with verbose logging |
 | `make icons` | Regenerate the icons (Mac) |
@@ -885,12 +1011,14 @@ architecture and every contract between the parts are in [docs/SPEC.md](docs/SPE
 | `internal/discovery/` | Finding devices: UDP announcements, subnet scan, add by address |
 | `internal/peer/` | Device-to-device HTTPS API with mutual TLS |
 | `internal/transfer/` | Sending and receiving |
+| `internal/render/` | Rendering Blender files: finding Blender, rendering for other computers, splitting a render over several |
 | `internal/identity/` | Device key, certificate and fingerprint |
 | `internal/fsutil/` | Safe file names, folder walking, free space |
 | `internal/platform/` | Operating-system integration (notifications, clipboard, right-click menus, install, the systemd service) |
 | `internal/tray/` | Tray icon on Linux (and Windows) |
 | `internal/protocol/` | Wire format shared by all devices |
 | `web/` | The interface (HTML, CSS, JavaScript, embedded into the program) |
+| `blender/` | The Blender add-on (Python), embedded into the program, and its tests |
 | `macos/` | The Swift menu bar app |
 | `scripts/` | Build, install and icon scripts, and Go tests for them |
 | `assets/icons/` | Generated icons |

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 
 import {
+  LANE_COLOURS,
   MARK_DEFS,
   MARK_HEIGHT,
   MARK_ROWS,
@@ -17,8 +18,18 @@ import {
   MARK_SVG,
   MARK_WIDTH,
   MAX_WINDOW_MANIFEST_BYTES,
+  UI_EVENTS,
   WINDOW_CHANNEL,
   cleanLabel,
+  countFrames,
+  expandFrames,
+  frameGrid,
+  laneHardware,
+  parseFrameList,
+  renderFinal,
+  renderStateLabel,
+  renderTimeLeft,
+  sceneFrames,
   dotDepth,
   dotsPath,
   dotTurn,
@@ -532,4 +543,71 @@ test('singleURL: a link with an invisible formatting character is refused', () =
   for (const cp of invisible) {
     assert.equal(singleURL(`https://example.com/${String.fromCodePoint(cp)}a`), null, `U+${cp.toString(16)}`);
   }
+});
+
+test('parseFrameList: the frame lists the core and the Render view use', () => {
+  assert.deepEqual(parseFrameList('1-240'), [{ start: 1, end: 240, step: 1 }]);
+  assert.deepEqual(parseFrameList(' 1 - 9 x 4 , 12'), [{ start: 1, end: 9, step: 4 }, { start: 12, end: 12, step: 1 }]);
+  assert.deepEqual(parseFrameList('0'), [{ start: 0, end: 0, step: 1 }]);
+  for (const bad of ['', '  ', '-1', '5-1', '1-9x0', '1,,2', 'a', '1048575', '12345678', '1.5', undefined, 7]) {
+    assert.equal(parseFrameList(bad), null, String(bad));
+  }
+});
+
+test('expandFrames / countFrames: sorted, each frame once', () => {
+  assert.deepEqual(expandFrames(parseFrameList('5,1-3,3')), [1, 2, 3, 5]);
+  assert.deepEqual(expandFrames(parseFrameList('1-9x4')), [1, 5, 9]);
+  assert.equal(countFrames('1-240x2'), 120);
+  assert.equal(countFrames('nope'), 0);
+  assert.equal(expandFrames(parseFrameList('0-200000'), 10).length, 10);
+});
+
+test('sceneFrames: a scene range as a frame list', () => {
+  assert.equal(sceneFrames({ frame_start: 1, frame_end: 250, frame_step: 1 }), '1-250');
+  assert.equal(sceneFrames({ frame_start: 1, frame_end: 250, frame_step: 2 }), '1-250x2');
+  assert.equal(sceneFrames({ frame_start: 7, frame_end: 7 }), '7');
+  assert.equal(sceneFrames({ frame_start: -3, frame_end: 10 }), '0-10');
+  assert.equal(sceneFrames(null), '0');
+});
+
+test('frameGrid: saved frames light in their lane, given ones amber, the rest wait', () => {
+  const job = { frames: '1-6', lanes: [{ saved: '1-2', chunk: '3-4' }, { saved: '5' }] };
+  assert.deepEqual(frameGrid(job), [
+    { state: 'saved', lane: 0 },
+    { state: 'saved', lane: 0 },
+    { state: 'given', lane: -1 },
+    { state: 'given', lane: -1 },
+    { state: 'saved', lane: 1 },
+    { state: 'waiting', lane: -1 },
+  ]);
+  // More frames than dots: a dot lights once all its frames are saved.
+  const big = { frames: '1-10', lanes: [{ saved: '1-5', chunk: '' }, { saved: '6', chunk: '' }] };
+  assert.deepEqual(frameGrid(big, 5), [
+    { state: 'saved', lane: 0 }, // frames 1-2
+    { state: 'saved', lane: 0 }, // 3-4
+    { state: 'saved', lane: 1 }, // 5-6: saved by two lanes, coloured by the last one's
+    { state: 'waiting', lane: -1 }, // 7-8
+    { state: 'waiting', lane: -1 }, // 9-10
+  ]);
+  assert.deepEqual(frameGrid({ frames: '', lanes: [] }), []);
+  assert.deepEqual(frameGrid({ frames: '1-3', lanes: 'nope' }).map((d) => d.state), ['waiting', 'waiting', 'waiting']);
+  assert.ok(LANE_COLOURS.length >= 4);
+});
+
+test('renderTimeLeft: from the pace so far, only while rendering', () => {
+  const now = Date.parse('2026-12-05T10:10:00Z');
+  const job = { state: 'rendering', frames_saved: 10, frames_total: 40, started_at: '2026-12-05T10:00:00Z' };
+  assert.equal(renderTimeLeft(job, now), 1800); // 10 frames in 10 min: 30 more take 30 min
+  assert.equal(renderTimeLeft({ ...job, frames_saved: 1 }, now), 0);
+  assert.equal(renderTimeLeft({ ...job, state: 'done' }, now), 0);
+  assert.equal(renderTimeLeft({ ...job, started_at: '' }, now), 0);
+});
+
+test('render labels', () => {
+  assert.equal(renderStateLabel('sending'), 'Sending the file');
+  assert.equal(renderStateLabel('something new'), 'Rendering');
+  assert.ok(renderFinal('done') && renderFinal('failed') && renderFinal('cancelled') && !renderFinal('rendering'));
+  assert.equal(laneHardware({ blender: '5.2.5', device: 'RTX with OptiX' }), 'Blender 5.2.5 · RTX with OptiX');
+  assert.equal(laneHardware({}), '');
+  assert.ok(UI_EVENTS.includes('render'));
 });

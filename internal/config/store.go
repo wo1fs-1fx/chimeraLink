@@ -215,6 +215,20 @@ func (st *Store) AutoAcceptTrusted() bool {
 	return st.cur.AutoAcceptTrusted
 }
 
+// RenderEnabled reports whether trusted devices may render on this computer.
+func (st *Store) RenderEnabled() bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.cur.RenderEnabled
+}
+
+// BlenderPath returns the blender_path setting ("" finds Blender).
+func (st *Store) BlenderPath() string {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.cur.BlenderPath
+}
+
 // IsTrusted reports whether the device ID is in the trusted list.
 func (st *Store) IsTrusted(id string) bool {
 	st.mu.RLock()

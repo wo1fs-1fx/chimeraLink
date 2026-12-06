@@ -573,6 +573,60 @@ button.act-title:hover { text-decoration-color: var(--silver); }
 .activity-empty { margin-top: 2px; }
 .activity-more { margin-top: 10px; }
 
+/* ---------- render (Blender files, docs/SPEC.md §9.9) ---------- */
+.render-layout { display: grid; grid-template-columns: minmax(300px, 440px) minmax(0, 1fr); gap: 24px; align-items: start; }
+@media (max-width: 920px) { .render-layout { grid-template-columns: minmax(0, 1fr); } }
+.render-new .row { grid-template-columns: 116px minmax(0, 1fr); }
+.render-new .row.stack { grid-template-columns: minmax(0, 1fr); }
+select.field { appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--pewter) 50%), linear-gradient(135deg, var(--pewter) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 52%, calc(100% - 10px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
+.rn-hint { margin: 0; align-self: center; }
+.rn-scene { color: var(--pewter); max-width: none; margin-top: 10px; overflow-wrap: anywhere; }
+.rn-unpacked .note-list { margin-top: 4px; word-break: break-all; }
+.rn-out { min-width: 0; display: grid; gap: 4px; }
+.rn-pcs-head { margin: 20px 0 0; min-height: 0; }
+.rn-pcs-head .small-head { margin: 0; }
+.rn-pcs { margin-top: 8px; }
+.rn-pcs li { grid-template-columns: auto auto minmax(0, 1fr); gap: 12px; cursor: pointer; }
+.rn-pcs .item-main { display: grid; gap: 1px; }
+.rn-pcs li.off { cursor: default; }
+.rn-pcs li.off .item-title { color: var(--pewter); }
+.rn-pcs .item-sub { white-space: normal; overflow-wrap: anywhere; }
+.rn-pcs li.off .item-sub { color: var(--pewter); }
+.rj-list { gap: 10px; }
+.rj { display: grid; gap: 8px; padding: 14px 16px; border-radius: 12px; background: var(--panel); border: 1px solid var(--edge-soft); }
+.rj-head { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 0 12px; }
+.rj-title { min-width: 0; display: grid; gap: 1px; }
+.rj-side { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; justify-content: flex-end; }
+.rj-state { font-size: 12.5px; color: var(--pewter); }
+.rj-state[data-tone="active"] { color: var(--ice); }
+.rj-state[data-tone="danger"] { color: var(--brick); }
+.rj .act-progress { margin-top: 0; }
+.rj .act-progress .pull-bar { max-width: none; }
+.rj-lanes { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
+.rj-lane { display: grid; grid-template-columns: 9px auto minmax(0, 1fr); align-items: start; gap: 8px; font-size: 12.5px; line-height: 1.45; color: var(--pewter); }
+.rj-swatch { inline-size: 8px; block-size: 8px; margin-top: 5px; border-radius: 50%; background: var(--lane-c, #93d4ee); }
+.rj-lane-name { color: var(--silver); font-weight: 560; white-space: nowrap; }
+.rj-lane-sub { min-width: 0; overflow-wrap: anywhere; }
+.rj-lane[data-state="failed"] .rj-lane-sub { color: var(--brick); }
+.rj-grid { display: flex; flex-wrap: wrap; gap: 4px; padding: 9px; border-radius: 9px; background: var(--well); border: 1px solid var(--edge-soft); }
+.rj-dot { inline-size: 8px; block-size: 8px; border-radius: 50%; background: #2a2f34; }
+.rj-dot.given { background: var(--amber); }
+.rj-dot.saved { background: var(--lane-c, #93d4ee); box-shadow: 0 0 4px color-mix(in srgb, var(--lane-c, #93d4ee) 45%, transparent); }
+.rj-reason { margin: 0; color: var(--brick); font-size: 12.5px; overflow-wrap: anywhere; }
+.rj-notes { margin: 0; padding-left: 18px; color: var(--pewter); font-size: 12px; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.rj-notes:empty { display: none; }
+.rn-addon { margin-top: 26px; display: grid; gap: 8px; justify-items: start; }
+.rn-addon .small-head, .rn-addon .fine { margin: 0; }
+.rn-addon .fine { overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .rj-head { grid-template-columns: 12px minmax(0, 1fr); gap: 8px 12px; }
+  .rj-side { grid-column: 1 / -1; justify-content: flex-start; }
+  .rj-lane { grid-template-columns: 9px minmax(0, 1fr); }
+  .rj-lane-sub { grid-column: 2; }
+}
+
 /* ---------- settings: panels in columns ---------- */
 .settings { column-width: 400px; column-gap: 18px; }
 .settings .panel { break-inside: avoid; margin: 0 0 18px; }

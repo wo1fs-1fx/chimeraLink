@@ -25,6 +25,9 @@ dist/
 # Node modules (the web UI tests need none; keep stray installs out)
 node_modules/
 
+# Python bytecode (the Blender add-on's tests run with -B, Blender itself may not)
+__pycache__/
+
 # macOS Finder litter
 .DS_Store
 

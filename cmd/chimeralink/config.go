@@ -65,6 +65,29 @@ var configKeys = []configKey{
 		func(p *app.SettingsPatch, b *bool) { p.OpenWindowOnRequest = b }),
 	boolKey("notifications", func(s app.SettingsView) bool { return s.Notifications },
 		func(p *app.SettingsPatch, b *bool) { p.Notifications = b }),
+	boolKey("render_enabled", func(s app.SettingsView) bool { return s.RenderEnabled },
+		func(p *app.SettingsPatch, b *bool) { p.RenderEnabled = b }),
+	{
+		name: "blender_path",
+		value: func(s app.SettingsView) string {
+			if s.BlenderPath == "" {
+				return "auto"
+			}
+			return s.BlenderPath
+		},
+		parse: func(v string) (app.SettingsPatch, error) {
+			v = strings.TrimSpace(v)
+			if v == "" || strings.EqualFold(v, "auto") {
+				auto := ""
+				return app.SettingsPatch{BlenderPath: &auto}, nil
+			}
+			abs, err := filepath.Abs(v) // relative to where the command runs, not the core
+			if err != nil {
+				return app.SettingsPatch{}, fmt.Errorf("blender_path: %w", err)
+			}
+			return app.SettingsPatch{BlenderPath: &abs}, nil
+		},
+	},
 }
 
 // boolKey describes a yes/no setting.

@@ -98,6 +98,13 @@ func (a *App) routes() map[string]http.HandlerFunc {
 		"POST /api/local/show":                         a.handleShow,
 		"POST /api/local/launch":                       a.handleLaunch,
 		"POST /api/local/quit":                         a.handleQuit,
+		"POST /api/local/render":                       a.handleRender,
+		"POST /api/local/render/{id}/cancel":           a.handleRenderCancel,
+		"POST /api/local/render/check":                 a.handleRenderCheck,
+		"POST /api/local/render/candidates":            a.handleRenderCandidates,
+		"POST /api/local/render/inspect":               a.handleRenderInspect,
+		"POST /api/local/render/{id}/reveal":           a.handleRenderReveal,
+		"POST /api/local/render/addon":                 a.handleRenderAddon,
 	}
 }
 
@@ -673,6 +680,8 @@ type SettingsPatch struct {
 	OpenWindowOnRequest *bool                 `json:"open_window_on_request,omitempty"`
 	Notifications       *bool                 `json:"notifications,omitempty"`
 	LaunchAtLogin       *bool                 `json:"launch_at_login,omitempty"`
+	RenderEnabled       *bool                 `json:"render_enabled,omitempty"`
+	BlenderPath         *string               `json:"blender_path,omitempty"`
 }
 
 func (p SettingsPatch) apply(s *config.Settings) {
@@ -684,6 +693,8 @@ func (p SettingsPatch) apply(s *config.Settings) {
 	setIf(&s.OpenWindowOnRequest, p.OpenWindowOnRequest)
 	setIf(&s.Notifications, p.Notifications)
 	setIf(&s.LaunchAtLogin, p.LaunchAtLogin)
+	setIf(&s.RenderEnabled, p.RenderEnabled)
+	setIf(&s.BlenderPath, p.BlenderPath)
 }
 
 func setIf[T any](dst *T, v *T) {
@@ -728,6 +739,11 @@ func (a *App) applySettingsPatch(p SettingsPatch) (config.Settings, error) {
 	if p.DownloadDir != nil && check.DownloadDir != cur.DownloadDir {
 		if err := ensureWritableDir(check.DownloadDir); err != nil {
 			return cur, newError(http.StatusBadRequest, "%s", err.Error())
+		}
+	}
+	if p.BlenderPath != nil && check.BlenderPath != cur.BlenderPath {
+		if err := a.checkBlenderPath(check.BlenderPath); err != nil {
+			return cur, err
 		}
 	}
 	if p.LaunchAtLogin != nil && !a.shellOwnsLoginItem() && *p.LaunchAtLogin != a.sys.launchAtLogin() {
@@ -960,13 +976,18 @@ func (a *App) handlePick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var pick func() ([]string, error)
+	pathsOnly := false // the render view's pickers only want a path
 	switch req.Mode {
 	case "files":
 		pick = a.sys.pickFiles
 	case "folder":
 		pick = a.sys.pickFolders
+	case "render-file":
+		pick, pathsOnly = a.sys.pickFiles, true
+	case "render-folder":
+		pick, pathsOnly = a.sys.pickFolders, true
 	default:
-		writeError(w, http.StatusBadRequest, `"mode" must be "files" or "folder".`)
+		writeError(w, http.StatusBadRequest, `"mode" must be "files", "folder", "render-file" or "render-folder".`)
 		return
 	}
 	peerID := ""
@@ -985,6 +1006,10 @@ func (a *App) handlePick(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := pickResponse{Paths: paths}
 	switch {
+	case pathsOnly:
+		if len(paths) > 1 {
+			resp.Paths = paths[:1]
+		}
 	case len(paths) == 0:
 	case peerID != "":
 		id, err := a.Send(SendRequest{PeerID: peerID, Paths: paths})

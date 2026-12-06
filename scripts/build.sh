@@ -11,6 +11,8 @@
 #                                        another device"
 #   chimeralink-linux-x64                Linux x86-64 (e.g. an Ubuntu laptop)
 #   chimeralink-linux-arm64              Linux ARM64
+#   chimeralink-blender.zip              the Blender add-on (Blender 4.2 or later) that
+#                                        starts renders from inside Blender
 #   install-macos.sh, install-linux.sh
 #   LICENSE, THIRD_PARTY_NOTICES.md      ChimeraLink's license and the licenses of the
 #                                        third-party software in the builds
@@ -543,6 +545,14 @@ copy_notices() {
 	done
 }
 
+# build_blender_addon zips the Blender add-on (blender/chimeralink_render) as a Blender
+# extension: the same zip the app saves with "Get the Blender add-on" (a host tool, so
+# it is run for this machine, not a cross target).
+build_blender_addon() {
+	step "Zipping the Blender add-on"
+	run env GOOS="$HOST_GOOS" GOARCH="$HOST_GOARCH" "$GO" run ./blender/zipaddon "$OUT/chimeralink-blender.zip"
+}
+
 # artifact_names prints the release files of this build (the ones SHA256SUMS.txt
 # covers), one per line.
 artifact_names() {
@@ -554,6 +564,7 @@ artifact_names() {
 	if [ "$WITH_WINDOWS" = 1 ]; then
 		echo ChimeraLink-Windows-x64.exe
 	fi
+	echo chimeralink-blender.zip
 	if [ "$NO_MAC" = 0 ]; then
 		echo install-macos.sh
 	fi
@@ -617,6 +628,7 @@ describe() {
 	chimeralink-linux-x64) echo "Linux x86-64, e.g. an Ubuntu laptop" ;;
 	chimeralink-linux-arm64) echo "Linux ARM64 (e.g. Raspberry Pi with a 64-bit OS)" ;;
 	ChimeraLink-Windows-x64.exe) echo "Windows 10/11, 64-bit (untested)" ;;
+	chimeralink-blender.zip) echo "Blender add-on: renders started from Blender (4.2+)" ;;
 	install-macos.sh) echo "installs ChimeraLink.app on a Mac" ;;
 	install-linux.sh) echo "installs ChimeraLink on Linux (run it next to the binaries)" ;;
 	LICENSE) echo "ChimeraLink's license (MIT)" ;;
@@ -692,6 +704,7 @@ main() {
 	fi
 	copy_install_scripts
 	copy_notices
+	build_blender_addon
 	write_checksums
 	summary
 }

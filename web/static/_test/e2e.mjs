@@ -346,6 +346,16 @@ class FakeCore {
     if (route === 'GET /api/local/diagnostics') return sendJSON(res, 200, { config_dir: '/home/you/.config/chimeralink', interfaces: [], discovery: {}, warnings: [] });
     if (route === 'PATCH /api/local/settings') return this.patchSettings(body, res);
     if (route === 'DELETE /api/local/transfers') return this.clearFinished(res);
+    // Rendering (docs/SPEC.md §9.6): what a scenario set up, and the bodies posted.
+    if (route === 'POST /api/local/render/candidates') return sendJSON(res, 200, this.renderCandidates ?? []);
+    if (route === 'POST /api/local/render/check') return sendJSON(res, 200, (this.renderCandidates ?? [])[0] ?? {});
+    if (route === 'POST /api/local/render/inspect') return sendJSON(res, this.renderScene ? 200 : 409, this.renderScene ?? { error: 'Blender isn’t installed on this computer.' });
+    if (route === 'POST /api/local/render') {
+      (this.renderBodies ??= []).push(JSON.parse(body.toString() || '{}'));
+      return sendJSON(res, 200, { job_id: 'e5'.repeat(16) });
+    }
+    if (route === 'POST /api/local/render/addon') return sendJSON(res, 200, { path: '/home/you/Downloads/chimeralink-blender.zip' });
+    if (route === 'POST /api/local/pick' && this.pickPaths) return sendJSON(res, 200, { paths: this.pickPaths });
     const upload = /^\/api\/local\/transfers\/([0-9a-f]{32})\/files\/(\d+)$/.exec(p);
     if (req.method === 'POST' && upload) return this.supply(upload[1], Number(upload[2]), res);
     return sendJSON(res, 200, {});
@@ -2695,6 +2705,112 @@ async function run() {
       const nearby = await page.eval(`Math.round(document.querySelector('#add-addr-input').getBoundingClientRect().width)`);
       check(nearby <= 360, `"Add by address" too (${nearby})`);
       check(page.errors().length === 0, `no console errors (${JSON.stringify(page.errors())})`);
+    });
+
+    // --- the Render view (docs/SPEC.md §9.9) ---------------------------------------------
+
+    await scenario('render-view', async (ctx) => {
+      const { check } = ctx;
+      const HELPER = 'b7'.repeat(32);
+      const job = {
+        id: 'd4'.repeat(16), file: 'orbit.blend', path: '/home/you/shots/orbit.blend', frames: '1-24', state: 'rendering',
+        frames_total: 24, frames_rendered: 6, frames_saved: 5, bytes_total: 1000, out_dir: '/home/you/Downloads/orbit frames',
+        engine: 'CYCLES', notes: ['Linux PC: The OptiX denoiser isn’t available here.'], started_at: iso(Date.now() - 60000), rev: 4,
+        lanes: [
+          { id: 'a1'.repeat(32), name: 'Test Laptop', here: true, state: 'rendering', blender: '5.2.2', device: 'GPU with Metal', frames_saved: 2, frames_rendered: 2, current_frame: 7, frame_progress: 0.5, saved: '1-2', chunk: '7-8' },
+          { id: HELPER, name: 'Linux PC', state: 'rendering', blender: '5.2.5', device: 'RTX with OptiX', frames_saved: 3, frames_rendered: 4, saved: '3-5', chunk: '6' },
+        ],
+      };
+      const c = await ctx.core((core) => {
+        core.state.env.blender = true;
+        core.state.env.native_pick = true; // the core's picker answers (Linux: zenity)
+        core.state.renders = [job];
+        core.renderCandidates = [
+          { id: 'a1'.repeat(32), name: 'Test Laptop', self: true, enabled: true, blenders: [{ version: '5.2.2' }], devices: ['GPU with Metal'], busy: false },
+          { id: HELPER, name: 'Linux PC', self: false, enabled: true, blenders: [{ version: '5.2.5' }], devices: ['RTX with OptiX'], busy: false },
+          { id: 'c3'.repeat(32), name: 'Office iMac', self: false, enabled: false, reason: 'Office iMac doesn’t render for other devices.', blenders: [], devices: [], busy: false },
+        ];
+        core.renderScene = { file: 'shot.blend', path: '/home/you/shots/shot.blend', version: '5.2', scene: 'Scene', frame_start: 1, frame_end: 48, frame_step: 2, engine: 'CYCLES', format: 'PNG', resolution_x: 1920, resolution_y: 1080, fps: 24, unpacked: ['/home/you/cache/a.vdb'], blender: '5.2.2' };
+        core.pickPaths = ['/home/you/shots/shot.blend'];
+      });
+      const page = await openConnected(ctx, c);
+      check(!(await page.eval(`document.querySelector('#mode-render').hidden`)), 'a computer with Blender has a Render view');
+      await page.eval(`document.querySelector('#mode-render').click()`);
+      check(!(await page.eval(`document.querySelector('#view-render').hidden`)), 'it shows');
+      await page.waitFor(`document.querySelectorAll('#rj-list li.rj').length === 1`);
+      check((await page.eval(`document.querySelector('li.rj .act-title').textContent`)) === 'orbit.blend', 'the render is listed');
+      check((await page.eval(`document.querySelectorAll('li.rj .rj-lane').length`)) === 2, 'with a row per computer');
+      const dots = async () => page.eval(`[...document.querySelectorAll('li.rj .rj-dot')].map((d) => d.className.replace('rj-dot', '').trim() || '-').join(' ')`);
+      check((await dots()).split(' ').length === 24, 'and a dot per frame');
+      check((await dots()).startsWith('saved saved saved saved saved given given given -'), `saved frames lit, the frames given amber (${await dots()})`);
+      check((await page.eval(`document.querySelector('li.rj .rj-notes').textContent`)).includes('OptiX denoiser'), 'with its notes');
+      // A newer view moves it on; an older one is ignored.
+      c.push('render', { ...job, frames_saved: 8, rev: 6, lanes: [{ ...job.lanes[0], saved: '1-2,7-8', chunk: '' }, job.lanes[1]] });
+      c.push('render', { ...job, frames_saved: 1, rev: 5 });
+      await page.waitFor(`document.querySelector('li.rj .rj-state').textContent.includes('8 of 24')`, 3000).then(
+        () => check(true, 'a newer view of the render moves it on (an older one is ignored)'),
+        () => check(false, 'a newer view of the render moves it on (an older one is ignored)'),
+      );
+      // A new render: choose the file, read its scene, tick computers, start.
+      await page.waitFor(`document.querySelectorAll('#rn-pcs li').length === 3`);
+      check((await page.eval(`document.querySelector('#rn-pcs li.off .item-sub').textContent`)).includes('doesn’t render'), 'a computer that can’t render says why');
+      check(await page.eval(`document.querySelector('#rn-pcs li.off input').disabled`), 'and can’t be ticked');
+      await page.eval(`document.querySelector('#rn-choose').click()`);
+      await page.waitFor(`document.querySelector('#rn-frames').value === '1-48x2'`);
+      check((await page.eval(`document.querySelector('#rn-file').textContent`)) === '/home/you/shots/shot.blend', 'the file chosen shows');
+      check((await page.eval(`document.querySelector('#rn-scene').textContent`)).includes('1920×1080'), 'with its scene');
+      check(!(await page.eval(`document.querySelector('#rn-unpacked').hidden`)), 'and the files it won’t take along');
+      check((await page.eval(`document.querySelector('#rn-out').textContent`)) === '/home/you/Downloads/shot frames', 'frames go to the download folder by default');
+      await page.eval(`document.querySelector('#rn-format').value = 'exr'`);
+      await page.eval(`document.querySelector('#rn-start').click()`);
+      await page.waitFor(`document.querySelector('#rn-start').textContent === 'Render'`);
+      const sent = c.renderBodies?.[0] ?? {};
+      check(
+        sent.path === '/home/you/shots/shot.blend' && sent.here === true && sent.peer_ids?.length === 1 && sent.peer_ids[0] === HELPER && sent.frames === '1-48x2' && sent.format === 'exr',
+        `the render request (${JSON.stringify(sent)})`,
+      );
+      // Cancel.
+      await page.eval(`document.querySelector('li.rj .rj-cancel').click()`);
+      const cancelAsked = () => c.requests.some((r) => r.method === 'POST' && r.path === `/api/local/render/${job.id}/cancel`);
+      for (let i = 0; i < 60 && !cancelAsked(); i++) await sleep(50);
+      check(cancelAsked(), 'Cancel asks ChimeraLink to stop the render');
+      c.push('render', { ...job, state: 'cancelled', frames_saved: 8, rev: 9, lanes: job.lanes.map((l) => ({ ...l, state: 'failed', reason: '' })) });
+      await page.waitFor(`document.querySelector('li.rj .rj-lane[data-state="stopped"]')`, 3000).catch(() => {});
+      const laneTexts = await page.eval(`[...document.querySelectorAll('li.rj .rj-lane')].map((li) => li.dataset.state + ': ' + li.querySelector('.rj-lane-sub').textContent)`);
+      check(
+        laneTexts.length === 2 && laneTexts.every((t) => t.startsWith('stopped: ') && !t.includes('Stopped.')),
+        `after a cancel the computers show their frames, not a failure (${JSON.stringify(laneTexts)})`,
+      );
+      // The Blender add-on: saved in the download folder, with how to install it.
+      await page.eval(`document.querySelector('#rn-addon').click()`);
+      await page.waitFor(`!document.querySelector('#rn-addon-note').hidden`, 3000).catch(() => {});
+      const addonNote = await page.eval(`document.querySelector('#rn-addon-note').textContent`);
+      check(
+        addonNote.startsWith('Saved chimeralink-blender.zip in /home/you/Downloads. To install it, drag it onto Blender’s window'),
+        `Get the Blender add-on says where it went (${addonNote})`,
+      );
+      // Files dragged over the Render view don't send the window to Devices.
+      await page.eval(`(() => {
+        const dt = new DataTransfer();
+        dt.items.add(new File(['x'], 'shot.blend'));
+        document.querySelector('#view-render').dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      })()`);
+      check(!(await page.eval(`document.querySelector('#view-render').hidden`)), 'a file dragged over the Render view stays there');
+      check((await page.eval(`document.querySelector('#drop-label-text').textContent`)) === 'Drop a .blend file to render it', 'and says what a drop does');
+      await page.eval(`window.dispatchEvent(new DragEvent('dragend'))`);
+    });
+
+    await scenario('render-view-hidden-without-blender', async (ctx) => {
+      const { check } = ctx;
+      const c = await ctx.core();
+      const page = await openConnected(ctx, c);
+      check(await page.eval(`document.querySelector('#mode-render').hidden`), 'no Render view without Blender, renders or rendering on');
+      c.state.settings = { ...c.state.settings, render_enabled: true };
+      c.push('settings', c.state.settings);
+      await page.waitFor(`!document.querySelector('#mode-render').hidden`, 3000).then(
+        () => check(true, 'turning rendering on shows it'),
+        () => check(false, 'turning rendering on shows it'),
+      );
     });
 
     // --- demo pages ----------------------------------------------------------------------

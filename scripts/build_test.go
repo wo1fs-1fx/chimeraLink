@@ -74,6 +74,23 @@ func TestBuildShipsLicenseFiles(t *testing.T) {
 	}
 }
 
+// TestBuildZipsTheBlenderAddon: the Blender add-on's zip is made for the host (not a
+// cross target), listed and covered by SHA256SUMS.txt.
+func TestBuildZipsTheBlenderAddon(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "dist")
+	text := dryRun(t, fakeGo(t), "--no-mac", "--skip-tests", "--out", out)
+	if !regexp.MustCompile(`\$ env GOOS=linux GOARCH=amd64 \S+ run ./blender/zipaddon ` + regexp.QuoteMeta(out) + `/chimeralink-blender\.zip\n`).MatchString(text) {
+		t.Errorf("no zip of the Blender add-on:\n%s", text)
+	}
+	if !regexp.MustCompile(`(?m)^\s+chimeralink-blender\.zip\s+Blender add-on`).MatchString(text) {
+		t.Errorf("chimeralink-blender.zip is not in the list of files a build writes:\n%s", text)
+	}
+	sums := regexp.MustCompile(`(?m)^.*> SHA256SUMS\.txt.*$`).FindString(text)
+	if !strings.Contains(sums, " chimeralink-blender.zip ") {
+		t.Errorf("SHA256SUMS.txt doesn't cover the add-on: %q", sums)
+	}
+}
+
 // TestBuildNamesTheGoVersion: build.sh asks for the Go version go.mod requires (older
 // 1.27 releases have known vulnerabilities), in its help and when go is missing.
 func TestBuildNamesTheGoVersion(t *testing.T) {

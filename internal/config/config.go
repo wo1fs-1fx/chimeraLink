@@ -58,6 +58,11 @@ type Settings struct {
 	LaunchAtLogin       bool                 `json:"launch_at_login"`
 	TrustedDevices      []TrustedDevice      `json:"trusted_devices"`
 	ManualPeers         []string             `json:"manual_peers"`
+	// RenderEnabled lets trusted devices render Blender files on this computer
+	// (docs/SPEC.md §9.1); off by default.
+	RenderEnabled bool `json:"render_enabled"`
+	// BlenderPath is the Blender program to render with; "" finds it.
+	BlenderPath string `json:"blender_path"`
 
 	// FirstRunDone is set once the first-run setup has been completed.
 	FirstRunDone bool `json:"first_run_done"`
@@ -138,6 +143,12 @@ func (s *Settings) Validate() error {
 		return err
 	}
 	s.ManualPeers = peers
+
+	blender, err := cleanBlenderPath(s.BlenderPath)
+	if err != nil {
+		return err
+	}
+	s.BlenderPath = blender
 	return nil
 }
 
@@ -166,6 +177,11 @@ func sanitizeLoaded(s *Settings, defaults Settings) {
 	}
 	s.TrustedDevices, _ = normalizeTrusted(s.TrustedDevices, false)
 	s.ManualPeers, _ = normalizeManualList(s.ManualPeers, false)
+	if blender, err := cleanBlenderPath(s.BlenderPath); err == nil {
+		s.BlenderPath = blender
+	} else {
+		s.BlenderPath = ""
+	}
 }
 
 // sanitizeDefaults makes sure the defaults themselves are usable.
@@ -264,6 +280,24 @@ func cleanDownloadDir(dir string) (string, error) {
 		return "", fmt.Errorf("download folder must be an absolute path (got %q)", dir)
 	}
 	return filepath.Clean(dir), nil
+}
+
+// maxBlenderPathBytes bounds the blender_path setting.
+const maxBlenderPathBytes = 4096
+
+// cleanBlenderPath validates the blender_path setting: empty (find Blender) or an
+// absolute path, which is cleaned.
+func cleanBlenderPath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	switch {
+	case p == "":
+		return "", nil
+	case strings.ContainsRune(p, 0) || len(p) > maxBlenderPathBytes:
+		return "", errors.New("blender_path isn't a usable path")
+	case !filepath.IsAbs(p):
+		return "", fmt.Errorf("blender_path must be a full path (got %q)", p)
+	}
+	return filepath.Clean(p), nil
 }
 
 // normalizeTrusted lowercases IDs, cleans names and platforms and removes duplicates

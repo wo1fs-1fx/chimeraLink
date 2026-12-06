@@ -8,6 +8,7 @@ import (
 	"chimeralink/internal/discovery"
 	"chimeralink/internal/identity"
 	"chimeralink/internal/protocol"
+	"chimeralink/internal/render"
 	"chimeralink/internal/transfer"
 )
 
@@ -55,6 +56,8 @@ type SettingsView struct {
 	LaunchAtLogin       bool                   `json:"launch_at_login"`
 	TrustedDevices      []config.TrustedDevice `json:"trusted_devices"`
 	ManualPeers         []string               `json:"manual_peers"`
+	RenderEnabled       bool                   `json:"render_enabled"`
+	BlenderPath         string                 `json:"blender_path"`
 }
 
 // StagedView describes the staged items (SPEC §4.1).
@@ -104,6 +107,8 @@ type Env struct {
 	// service, docs/SPEC.md §8.1): quitting it stops receiving until the service is
 	// started again, so the UI hides its Quit button.
 	Service bool `json:"service"`
+	// Blender is true when Blender was found on this computer (docs/SPEC.md §9.6).
+	Blender bool `json:"blender"`
 }
 
 // State is the full UI state (GET /api/local/state and the SSE "hello" event).
@@ -115,6 +120,7 @@ type State struct {
 	Staged    *StagedView         `json:"staged"`
 	Share     ShareInfo           `json:"share"`
 	Env       Env                 `json:"env"`
+	Renders   []render.JobView    `json:"renders"` // docs/SPEC.md §9.6
 }
 
 // attention asks the UI to draw the user's attention.
@@ -133,6 +139,7 @@ func (a *App) State() State {
 		Staged:    a.currentStaged(),
 		Share:     a.share.info(),
 		Env:       a.env(),
+		Renders:   a.renderList(),
 	}
 }
 
@@ -170,6 +177,8 @@ func newSettingsView(s config.Settings) SettingsView {
 		LaunchAtLogin:       s.LaunchAtLogin,
 		TrustedDevices:      append([]config.TrustedDevice{}, s.TrustedDevices...),
 		ManualPeers:         append([]string{}, s.ManualPeers...),
+		RenderEnabled:       s.RenderEnabled,
+		BlenderPath:         s.BlenderPath,
 	}
 }
 

@@ -9,7 +9,7 @@ BUILD_FLAGS ?=
 TARGETS     := darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64
 
 .DEFAULT_GOAL := all
-.PHONY: all build linux windows quick test test-ui test-ui-e2e test-mac vet icons run clean help
+.PHONY: all build linux windows quick test test-ui test-ui-e2e test-mac test-blender vet icons run clean help
 
 all: build ## Same as "build"
 
@@ -37,6 +37,10 @@ test-ui-e2e: ## Web UI end-to-end tests in headless Chrome against a fake core (
 
 test-mac: ## macOS menu bar app unit tests (swiftc, nothing is shown on screen)
 	bash macos/Tests/run-tests.sh
+
+test-blender: ## Tests with a real Blender: make test-blender BLENDER=/path/to/blender
+	@test -n "$(BLENDER)" || { echo "Name Blender's program: make test-blender BLENDER=/Applications/Blender.app/Contents/MacOS/Blender"; exit 2; }
+	CHIMERALINK_TEST_BLENDER="$(BLENDER)" $(GO) test -count=1 -run 'Blender' ./blender/ ./internal/app/
 
 vet: ## go vet for every OS/architecture that must compile (CGO disabled)
 	@set -e; for t in $(TARGETS); do \
