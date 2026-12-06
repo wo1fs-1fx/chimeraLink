@@ -512,7 +512,7 @@ ChimeraLink when I log in*), **Trusted devices**, **Devices added by address**,
 **Right-click menu**, **Get ChimeraLink on another device**, **Diagnostics** and **About**
 (version, device ID, fingerprint and settings folder).
 
-![The top of the Settings page: the device name, who can send to this device and where received files go, next to Devices added by address, Right-click menu and Get ChimeraLink on another device](docs/images/settings.png)
+![The top of the Settings page: the device name, who can send to this device and where received files go, next to Trusted devices, Devices added by address and Right-click menu](docs/images/settings.png)
 
 ## Headless use over SSH
 
