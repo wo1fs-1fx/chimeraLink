@@ -621,6 +621,8 @@ the image format and the folder for the frames, tick the computers to use and cl
 or why it can't. A render shows every computer's part and a dot per frame, lit in the
 colour of the computer that rendered it.
 
+![The Render view: a new render with its Blender file, frames, image format, folder and the computers to use, one of which doesn't render for others; next to it a render going on this Mac and a Linux PC, a dot per frame lit in the colour of the computer that rendered it, and a finished render](docs/images/render.png)
+
 ### From Blender
 
 The ChimeraLink add-on (Blender 4.2 or later) puts the same controls in Blender:
